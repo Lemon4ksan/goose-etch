@@ -48,42 +48,42 @@ checkfree fn png_type_is(src: const u8[:], type_off: i64, tag: const u8[:]) -> b
         && src[type_off + 3] == tag[3];
 }
 
+checkfree fn png_slice(src: const u8[:], start: i64, end: i64) -> const u8[:] {
+    guard start >= 0 && start <= end && end <= src.len else { return ""; }
+    return src[start..end];
+}
+
 fn png_next_chunk(src: const u8[:], pos: i64&) -> PngChunk, Status {
-    guard pos >= 0 && src.len >= PNG_CHUNK_OVERHEAD && pos <= src.len - PNG_CHUNK_OVERHEAD else {
+    let p = pos;
+    guard p >= 0 && src.len >= PNG_CHUNK_OVERHEAD && p <= src.len - PNG_CHUNK_OVERHEAD else {
         return PngChunk { .. }, Status.NeedMore;
     }
-    let clen_u32, _ = read_u32be(src, pos);
+    let rem = src[p..];
+    let clen_u32, _ = read_u32be(rem, 0);
     let clen: i64 = clen_u32;
     guard clen <= PNG_MAX_CHUNK_LEN else { return PngChunk { .. }, Status.CorruptedData; }
-    guard clen <= src.len - (pos + PNG_CHUNK_OVERHEAD) else {
-        return PngChunk { .. }, Status.NeedMore;
-    }
-
-    let type_off = pos + 4;
-    let data_off = pos + 8;
-    let crc_off = data_off + clen;
-    let calc_crc = crc32_ieee(src[type_off..crc_off]);
-    let file_crc, _ = read_u32be(src, crc_off);
+    let crc_rel = 8 + clen;
+    guard crc_rel >= 8 && crc_rel <= rem.len - 4 else { return PngChunk { .. }, Status.NeedMore; }
+    let calc_crc = crc32_ieee(rem[4..crc_rel]);
+    let file_crc, _ = read_u32be(rem, crc_rel);
     guard calc_crc == file_crc else { return PngChunk { .. }, Status.CorruptedData; }
 
-    let raw_off = pos;
-    pos = crc_off + 4;
+    pos = p + crc_rel + 4;
     return PngChunk {
-        raw_off:  raw_off,
-        type_off: type_off,
-        data_off: data_off,
+        raw_off:  p,
+        type_off: p + 4,
+        data_off: p + 8,
         data_len: clen,
     }, Status.Ok;
 }
 
 checkfree fn png_find_nul(data: const u8[:], start: i64) -> i64, bool {
-    guard start >= 0 else { return -1, false; }
-    var i = start;
-    while i < data.len {
-        if data[i] == 0 {
-            return i, true;
+    guard start >= 0 && start <= data.len else { return -1, false; }
+    let tail = data[start..];
+    for &b, idx in tail {
+        if b == 0 {
+            return start + idx, true;
         }
-        i += 1;
     }
     return -1, false;
 }
@@ -92,12 +92,12 @@ fn png_decode_text(raw: const u8[:], out: u8[..256]&) -> bool {
     out.clear();
     let trimmed = trim_before_nul(raw);
     guard trimmed.len > 0 else { return false; }
-    let capped = trimmed[..min(trimmed.len, 256)];
+    let capped = if trimmed.len > 256 { trimmed[..256] } else { trimmed };
     if is_valid_utf8(capped) {
         out.append(capped);
         return true;
     }
-    let l1 = capped[..min(capped.len, 128)];
+    let l1 = if capped.len > 128 { capped[..128] } else { capped };
     return latin1_to_utf8(l1, out) && out.len > 0;
 }
 fn png_apply_text_kv(kw: const u8[:], val: const u8[:], bag: TagBag&, meta: TagMeta&) {
@@ -127,14 +127,13 @@ fn png_apply_text_kv(kw: const u8[:], val: const u8[:], bag: TagBag&, meta: TagM
 
 fn png_handle_text(data: const u8[:], bag: TagBag&, meta: TagMeta&) -> Status {
     let nul, ok = png_find_nul(data, 0);
-    guard ok && nul >= 1 && nul <= PNG_MAX_KW_LEN else { return Status.CorruptedData; }
+    guard ok && nul >= 1 && nul <= PNG_MAX_KW_LEN && nul < data.len else {
+        return Status.CorruptedData;
+    }
     let kw = data[..nul];
     let raw = data[nul + 1..];
     if ascii_ieq(kw, "XML:com.adobe.xmp") {
-        meta.has_xmp = true;
-        meta.found = true;
-        let _ = bag.set_text("XMP", "present");
-        exif_extract_xmp_summary(raw, bag, meta);
+        png_apply_text_kv(kw, raw, bag, meta);
         return Status.Ok;
     }
     var buf: u8[..256] = [];
@@ -153,7 +152,7 @@ fn png_handle_itxt(data: const u8[:], bag: TagBag&, meta: TagMeta&) -> Status {
     let lang_end, ok2 = png_find_nul(data, nul + 3);
     guard ok2 else { return Status.CorruptedData; }
     let trans_end, ok3 = png_find_nul(data, lang_end + 1);
-    guard ok3 else { return Status.CorruptedData; }
+    guard ok3 && trans_end >= 0 && trans_end < data.len else { return Status.CorruptedData; }
     let text_raw = data[trans_end + 1..];
 
     if comp_flag != 0 {
@@ -165,10 +164,7 @@ fn png_handle_itxt(data: const u8[:], bag: TagBag&, meta: TagMeta&) -> Status {
         return Status.Ok;
     }
     if ascii_ieq(kw, "XML:com.adobe.xmp") {
-        meta.has_xmp = true;
-        meta.found = true;
-        let _ = bag.set_text("XMP", "present");
-        exif_extract_xmp_summary(text_raw, bag, meta);
+        png_apply_text_kv(kw, text_raw, bag, meta);
         return Status.Ok;
     }
     var buf: u8[..256] = [];
@@ -229,7 +225,7 @@ fn png_read_into(src: const u8[:], bag: TagBag&, meta: TagMeta&) -> Status {
             guard ch.data_len == 0 else { return Status.CorruptedData; }
             break;
         }
-        let data = src[ch.data_off..ch.data_off + ch.data_len];
+        let data = png_slice(src, ch.data_off, ch.data_off + ch.data_len);
         if png_type_is(src, ch.type_off, "tEXt") {
             let tst = png_handle_text(data, bag, meta);
             guard tst.ok() else { return tst; }
@@ -287,12 +283,8 @@ checkfree fn png_valid_keyword(kw: const u8[:]) -> bool {
     for b in kw {
         let ok_byte = (b >= 0x20 && b <= 0x7E) || (b >= 0xA1);
         guard ok_byte else { return false; }
-        if b == ' ' {
-            if prev_space { return false; }
-            prev_space = true;
-        } else {
-            prev_space = false;
-        }
+        if b == ' ' && prev_space { return false; }
+        prev_space = b == ' ';
     }
     return true;
 }
@@ -368,8 +360,11 @@ fn png_write_stripped_exif<B>(data: const u8[:], opts: WriteOpts, out: B&) -> St
     guard dlen <= PNG_MAX_CHUNK_LEN && out.cap - out.len >= 4 else {
         return Status.BufferTooSmall;
     }
-    let _ = patch_u32be(out[..], c_start, dlen as! u32);
-    let crc = crc32_ieee(out[c_start + 4..out.len]);
+    let out_bytes = out[..];
+    let crc_off = c_start + 4;
+    guard crc_off >= 0 && crc_off <= out_bytes.len else { return Status.CorruptedData; }
+    let _ = patch_u32be(out_bytes, c_start, dlen as! u32);
+    let crc = crc32_ieee(out_bytes[crc_off..]);
     let _ = write_u32be(out, crc);
     return Status.Ok;
 }
@@ -410,23 +405,17 @@ fn png_strip_privacy<B>(src: const u8[:], opts: WriteOpts, out: B&) -> Status {
             guard ch.data_len == 0 else { return Status.CorruptedData; }
         }
 
-        if png_is_safe_chunk(src, ch.type_off) {
-            let raw_len = pos - ch.raw_off;
-            guard out.cap - out.len >= raw_len else { return Status.BufferTooSmall; }
-            out.append(src[ch.raw_off..pos]);
-        } else if png_type_is(src, ch.type_off, "eXIf") {
-            if !opts.strip_privacy && !opts.strip_gps_only {
-                let raw_len = pos - ch.raw_off;
-                guard out.cap - out.len >= raw_len else { return Status.BufferTooSmall; }
-                out.append(src[ch.raw_off..pos]);
-            } else {
-                let est = png_write_stripped_exif(src[ch.data_off..ch.data_off + ch.data_len], opts, out);
-                guard est.ok() else { return est; }
-            }
-        } else if !opts.strip_privacy && (png_is_privacy_chunk(src, ch.type_off) || opts.preserve_unknown) {
-            let raw_len = pos - ch.raw_off;
-            guard out.cap - out.len >= raw_len else { return Status.BufferTooSmall; }
-            out.append(src[ch.raw_off..pos]);
+        let is_exif = png_type_is(src, ch.type_off, "eXIf");
+        if is_exif && (opts.strip_privacy || opts.strip_gps_only) {
+            let est = png_write_stripped_exif(png_slice(src, ch.data_off, ch.data_off + ch.data_len), opts, out);
+            guard est.ok() else { return est; }
+        } else if png_is_safe_chunk(src, ch.type_off)
+            || is_exif
+            || (!opts.strip_privacy && (png_is_privacy_chunk(src, ch.type_off) || opts.preserve_unknown))
+        {
+            let raw_chunk = png_slice(src, ch.raw_off, pos);
+            guard out.cap - out.len >= raw_chunk.len else { return Status.BufferTooSmall; }
+            out.append(raw_chunk);
         }
 
         if is_iend {

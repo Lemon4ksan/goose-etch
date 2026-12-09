@@ -1,0 +1,21 @@
+# scope_name | kind (bench|stage) | path_prefixes [| bench_file]
+Detect_Formats | bench | api/etch_api.goose | benches/etch_bench.goose
+Read_ID3v2_Compound | bench | api/etch_api.goose,id3/id3v2.goose,id3/id3v1.goose,flac/flac.goose | benches/etch_bench.goose
+Read_FLAC_Metadata | bench | flac/flac.goose | benches/etch_bench.goose
+Read_Ogg_Opus | bench | ogg/ogg.goose,flac/flac.goose | benches/etch_bench.goose
+Read_MP4_Moov | bench | mp4/mp4_tags.goose | benches/etch_bench.goose
+Read_WebM_EBML | bench | ebml/ebml_tags.goose | benches/etch_bench.goose
+Read_WAV_RIFF | bench | riff/riff_tags.goose,id3/id3v2.goose | benches/etch_bench.goose
+Read_JPEG_EXIF_XMP | bench | image/jpeg.goose,image/exif.goose | benches/etch_bench.goose
+Read_PNG_Chunks | bench | image/png.goose,image/exif.goose | benches/etch_bench.goose
+Write_ID3v2 | bench | id3/id3v2.goose,id3/id3v1.goose,api/etch_api.goose | benches/etch_bench.goose
+Write_FLAC_InPlace | bench | flac/flac.goose | benches/etch_bench.goose
+Write_Ogg_Opus | bench | ogg/ogg.goose,flac/flac.goose | benches/etch_bench.goose
+Write_MP4_ShiftOffsets | bench | mp4/mp4_tags.goose | benches/etch_bench.goose
+Strip_JPEG_Privacy | bench | image/jpeg.goose,image/exif.goose | benches/etch_bench.goose
+Strip_PNG_Privacy | bench | image/png.goose,image/exif.goose | benches/etch_bench.goose
+Strip_WebP_Privacy | bench | riff/riff_tags.goose,image/exif.goose | benches/etch_bench.goose
+Strip_WebM_InPlace | bench | ebml/ebml_tags.goose | benches/etch_bench.goose
+ProbeSession_MP4_Range | bench | api/etch_api.goose,mp4/mp4_tags.goose | benches/etch_bench.goose
+Core_CP1251_Base64 | bench | core/encoding.goose | benches/etch_bench.goose
+Core_TagBag_Roundtrip | bench | core/tag_bag.goose,core/types.goose | benches/etch_bench.goose

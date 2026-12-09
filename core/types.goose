@@ -143,15 +143,17 @@ checkfree fn utf8_trunc_len(src: const u8[:], max_bytes: i64) -> i64 {
 fn copy_bounded_utf8(dst: u8[:], src: const u8[:]) -> u8 {
     let cap = min(dst.len, 255);
     let n = utf8_trunc_len(src, cap);
-    if n > 0 {
+    if n > 0 && n <= dst.len && n <= src.len {
         dst[..n].copy_from(src[..n]);
+        return n as! u8;
     }
-    return n as! u8;
+    return 0;
 }
 
 // Returns `buf[..min(len, buf.len)]`.
 inline fn bounded_slice(buf: const u8[:], len: u8) -> const u8[:] {
     let n = min(len as i64, buf.len);
+    guard n >= 0 && n <= buf.len else { return buf; }
     return buf[..n];
 }
 

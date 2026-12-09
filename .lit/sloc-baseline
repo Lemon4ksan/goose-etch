@@ -1,0 +1,27 @@
+# goose-sloc baseline v1 bce_measured=1
+TOTAL 15 11284 9140 93414 516 277 0
+DIR . 1 16 16 76 3 0
+DIR api 1 844 738 7846 37 0
+DIR core 3 1726 1290 15045 161 0
+DIR ebml 1 1079 921 9139 28 0
+DIR flac 1 1158 877 8496 45 0
+DIR id3 2 1120 934 9032 79 0
+DIR image 3 1242 1089 10927 63 0
+DIR mp4 1 2134 1779 18124 25 0
+DIR ogg 1 1207 895 8637 49 0
+DIR riff 1 758 601 6092 26 0
+FILE etch.goose 16 16 76 3 100 0 0
+FILE api/etch_api.goose 844 738 7846 37 87 0 0
+FILE core/encoding.goose 1065 814 9718 113 76 24 0
+FILE core/tag_bag.goose 416 353 3662 26 85 0 0
+FILE core/types.goose 245 123 1665 22 50 0 0
+FILE ebml/ebml_tags.goose 1079 921 9139 28 85 2 0
+FILE flac/flac.goose 1158 877 8496 45 76 0 0
+FILE id3/id3v1.goose 205 151 1798 34 74 0 0
+FILE id3/id3v2.goose 915 783 7234 45 86 0 0
+FILE image/exif.goose 588 504 5348 22 86 0 0
+FILE image/jpeg.goose 288 258 2302 17 90 0 0
+FILE image/png.goose 366 327 3277 24 89 0 0
+FILE mp4/mp4_tags.goose 2134 1779 18124 25 83 89 0
+FILE ogg/ogg.goose 1207 895 8637 49 74 162 0
+FILE riff/riff_tags.goose 758 601 6092 26 79 0 0

@@ -123,18 +123,31 @@ fn detect(src: const u8[:]) -> ContainerKind, MediaKind {
     return ContainerKind.Unknown, MediaKind.Unknown;
 }
 
-fn api_is_partial_magic(src: const u8[:]) -> bool {
+checkfree fn api_is_partial_prefix(src: const u8[:], magic: const u8[:], need_len: i64) -> bool {
+    guard src.len < need_len else { return false; }
+    let cmp_len = if src.len < magic.len { src.len } else { magic.len };
+    for i in cmp_len {
+        if src[i] != magic[i] {
+            return false;
+        }
+    }
+    return true;
+}
+
+checkfree fn api_is_partial_magic(src: const u8[:]) -> bool {
     guard src.len > 0 else { return true; }
-    if src.len < 3 && src == "ID3"[..src.len] { return true; }
-    if src.len < 4 && src == FLAC_MAGIC[..src.len] { return true; }
-    if src.len < 4 && src == OGG_CAPTURE_PATTERN[..src.len] { return true; }
-    if src.len < 12 && src[..min(src.len, 4)] == "RIFF"[..min(src.len, 4)] { return true; }
-    if src.len < PNG_SIG_LEN && src == PNG_SIG[..src.len] { return true; }
+    if api_is_partial_prefix(src, "ID3", 3) { return true; }
+    if api_is_partial_prefix(src, FLAC_MAGIC, 4) { return true; }
+    if api_is_partial_prefix(src, OGG_CAPTURE_PATTERN, 4) { return true; }
+    if api_is_partial_prefix(src, "RIFF", 12) { return true; }
+    if api_is_partial_prefix(src, PNG_SIG[..], PNG_SIG_LEN) { return true; }
     if src.len == 1 && src[0] == JPEG_MARKER_PREFIX { return true; }
     if src.len == 2 && src[0] == JPEG_MARKER_PREFIX && src[1] == JPEG_M_SOI { return true; }
-    if src.len < 4 && (src == "II*\x00"[..src.len] || src == "MM\x00*"[..src.len]) { return true; }
+    if api_is_partial_prefix(src, "II*\x00", 4) || api_is_partial_prefix(src, "MM\x00*", 4) {
+        return true;
+    }
     const ebml_sig: u8[4] = [0x1A, 0x45, 0xDF, 0xA3];
-    if src.len < 4 && src == ebml_sig[..src.len] { return true; }
+    if api_is_partial_prefix(src, ebml_sig[..], 4) { return true; }
     if src.len < MP4_BOX_HDR_SIZE && (src.len < 4 || src[0] == 0) { return true; }
     return false;
 }
@@ -147,20 +160,14 @@ fn api_bag_has_front_pic(bag: const TagBag&) -> bool {
     return false;
 }
 
+fn api_bag_has_key(bag: const TagBag&, k: const u8[:]) -> bool {
+    if k.len == 0 { return false; }
+    let _, ok = bag.get_text(k);
+    return ok;
+}
+
 fn api_bag_has_any(bag: const TagBag&, a: const u8[:], b: const u8[:], c: const u8[:] = "", d: const u8[:] = "") -> bool {
-    let _, ok0 = bag.get_text(a);
-    if ok0 { return true; }
-    let _, ok1 = bag.get_text(b);
-    if ok1 { return true; }
-    if c.len > 0 {
-        let _, ok2 = bag.get_text(c);
-        if ok2 { return true; }
-    }
-    if d.len > 0 {
-        let _, ok3 = bag.get_text(d);
-        if ok3 { return true; }
-    }
-    return false;
+    return api_bag_has_key(bag, a) || api_bag_has_key(bag, b) || api_bag_has_key(bag, c) || api_bag_has_key(bag, d);
 }
 
 fn api_bag_has_canonical_conflict(bag: const TagBag&, k: const u8[:]) -> bool {
@@ -327,8 +334,8 @@ fn api_read_webp(src: const u8[:], bag: TagBag&, meta: TagMeta&) -> Status {
     meta.container = ContainerKind.Webp;
     meta.media_kind = MediaKind.Image;
     meta.found = true;
-    if info.has_exif && info.exif_len > 0 && info.exif_off >= 0 && info.exif_off + info.exif_len <= src.len {
-        let est = exif_read_into(src[info.exif_off..info.exif_off + info.exif_len], bag, meta);
+    if info.has_exif && info.exif_len > 0 && info.exif_off >= 0 && info.exif_off <= src.len - info.exif_len {
+        let est = exif_read_into(png_slice(src, info.exif_off, info.exif_off + info.exif_len), bag, meta);
         guard est.ok() else { return est; }
     }
     return Status.Ok;
@@ -342,8 +349,8 @@ fn api_read_heif(src: const u8[:], bag: TagBag&, meta: TagMeta&) -> Status {
     meta.container = ContainerKind.Mp4;
     meta.media_kind = MediaKind.Image;
     meta.found = true;
-    if hi.has_exif && hi.exif_len > 0 && hi.exif_off >= 0 && hi.exif_off + hi.exif_len <= src.len {
-        let est = exif_read_into(src[hi.exif_off..hi.exif_off + hi.exif_len], bag, meta);
+    if hi.has_exif && hi.exif_len > 0 && hi.exif_off >= 0 && hi.exif_off <= src.len - hi.exif_len {
+        let est = exif_read_into(png_slice(src, hi.exif_off, hi.exif_off + hi.exif_len), bag, meta);
         guard est.ok() else { return est; }
     }
     return Status.Ok;
@@ -532,9 +539,9 @@ fn api_write_png<B>(
     guard png_type_is(src, ihdr.type_off, "IHDR") && ihdr.data_len == PNG_IHDR_LEN else {
         return Status.CorruptedData;
     }
-    let ihdr_len = pos - ihdr.raw_off;
-    guard out.cap - out.len >= ihdr_len else { return Status.BufferTooSmall; }
-    out.append(src[ihdr.raw_off..pos]);
+    let ihdr_raw = png_slice(src, ihdr.raw_off, pos);
+    guard out.cap - out.len >= ihdr_raw.len else { return Status.BufferTooSmall; }
+    out.append(ihdr_raw);
 
     var st = api_write_png_text_if_nonempty("Title", api_pick_bag(meta.title_slice(), bag, "Title", "TITLE", "TIT2"), out);
     guard st.ok() else { return st; }
@@ -567,12 +574,12 @@ fn api_write_png<B>(
             || png_type_is(src, ch.type_off, "iTXt")
             || png_type_is(src, ch.type_off, "zTXt");
         if png_type_is(src, ch.type_off, "eXIf") && opts.strip_gps_only {
-            st = png_write_stripped_exif(src[ch.data_off..ch.data_off + ch.data_len], opts, out);
+            st = png_write_stripped_exif(png_slice(src, ch.data_off, ch.data_off + ch.data_len), opts, out);
             guard st.ok() else { return st; }
         } else if !is_txt && (png_is_safe_chunk(src, ch.type_off) || opts.preserve_unknown || png_type_is(src, ch.type_off, "eXIf")) {
-            let raw_len = pos - ch.raw_off;
-            guard out.cap - out.len >= raw_len else { return Status.BufferTooSmall; }
-            out.append(src[ch.raw_off..pos]);
+            let raw_chunk = png_slice(src, ch.raw_off, pos);
+            guard out.cap - out.len >= raw_chunk.len else { return Status.BufferTooSmall; }
+            out.append(raw_chunk);
         }
         if is_iend { break; }
     }
@@ -627,7 +634,7 @@ fn api_write_id3<B>(
     let st2 = id3v2_write_v24(bag, meta, "", cover_mime, cover_bytes, wopts, out);
     guard st2.ok() else { return st2; }
 
-    let body = src[body_start..body_end];
+    let body = png_slice(src, body_start, body_end);
     guard body.len <= out.cap - out.len else { return Status.BufferTooSmall; }
     if body.len > 0 {
         out.append(body);
@@ -691,8 +698,8 @@ fn api_strip_webp<B>(src: const u8[:], strip_opts: WriteOpts, out: B&) -> Status
     guard st.ok() else { return st; }
 
     var rep_exif: u8[..16384] = [];
-    if info.has_exif && info.exif_len > 0 && info.exif_off >= 0 && info.exif_off + info.exif_len <= src.len {
-        let est = exif_strip_tiff(src[info.exif_off..info.exif_off + info.exif_len], strip_opts, rep_exif);
+    if info.has_exif && info.exif_len > 0 && info.exif_off >= 0 && info.exif_off <= src.len - info.exif_len {
+        let est = exif_strip_tiff(png_slice(src, info.exif_off, info.exif_off + info.exif_len), strip_opts, rep_exif);
         guard est.ok() else { return est; }
     }
     return webp_strip_chunks(src, rep_exif[..], WebpXmpMode.Strip, WebpIccMode.Keep, out);
@@ -701,7 +708,7 @@ fn api_strip_webp<B>(src: const u8[:], strip_opts: WriteOpts, out: B&) -> Status
 fn api_strip_id3<B>(src: const u8[:], kind: ContainerKind, out: B&) -> Status {
     let body_start, body_end, bst = api_resolve_id3_body(src, kind);
     guard bst.ok() else { return bst; }
-    let body = src[body_start..body_end];
+    let body = png_slice(src, body_start, body_end);
     guard body.len <= out.cap - out.len else { return Status.BufferTooSmall; }
     if body.len > 0 {
         out.append(body);
@@ -728,11 +735,7 @@ fn strip_privacy<B>(src: const u8[:], opts: WriteOpts, out: B&) -> Status {
     }
 
     var strip_opts = opts;
-    if opts.strip_gps_only {
-        strip_opts.strip_privacy = false;
-    } else {
-        strip_opts.strip_privacy = true;
-    }
+    strip_opts.strip_privacy = !opts.strip_gps_only;
 
     let empty_bag = TagBag { .. };
     let empty_meta = TagMeta { .. };
@@ -760,7 +763,9 @@ fn strip_privacy<B>(src: const u8[:], opts: WriteOpts, out: B&) -> Status {
         Webm => {
             guard src.len <= out.cap - out.len else { return Status.BufferTooSmall; }
             out.append(src);
-            st = ebml_strip_tags_in_place(out[saved_len..]);
+            let out_bytes = out[..];
+            guard saved_len >= 0 && saved_len <= out_bytes.len else { return Status.CorruptedData; }
+            st = ebml_strip_tags_in_place(out_bytes[saved_len..]);
         },
         Unknown => { return Status.InvalidFormat; },
     }
@@ -886,14 +891,15 @@ fn feed_range<B>(
         Mp4 => {
             guard chunk.len >= MP4_BOX_HDR_SIZE else { return Status.NeedMore; }
             var p: i64 = 0;
-            while p < chunk.len {
+            for _step in chunk.len / MP4_BOX_HDR_SIZE {
+                if p >= chunk.len { break; }
                 let box, bst = mp4_next_box(chunk, p, chunk.len, Mp4BoundsMode.TopLevel);
                 guard bst.ok() else {
                     if p == 0 { return mp4_read_moov(chunk, bag, meta, cover_out); }
                     return bst;
                 }
                 if box.box_type == MP4_BOX_MOOV {
-                    let mst = mp4_read_moov(chunk[box.offset..box.end], bag, meta, cover_out);
+                    let mst = mp4_read_moov(png_slice(chunk, box.offset, box.end), bag, meta, cover_out);
                     guard mst.ok() else { return mst; }
                     if meta.media_kind == MediaKind.Unknown { meta.media_kind = MediaKind.Audio; }
                     ps.media_kind = meta.media_kind;
@@ -901,6 +907,7 @@ fn feed_range<B>(
                     ps.done = true;
                     return Status.Ok;
                 }
+                guard box.end > p else { return Status.CorruptedData; }
                 p = box.end;
             }
             return Status.InvalidFormat;

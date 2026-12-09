@@ -124,15 +124,17 @@ checkfree fn ogg_sum_lacing(lacing: const u8[:]) -> i64 {
 }
 
 fn ogg_find_capture(buf: const u8[:], start_pos: i64) -> i64 {
-    guard start_pos >= 0 && start_pos <= buf.len - OGG_CAPTURE_LEN else { return -1; }
-    let limit = buf.len - OGG_CAPTURE_LEN + 1;
-    for i in start_pos..limit {
-        if buf[i] == OGG_CAPTURE_PATTERN[0]
-            && buf[i + 1] == OGG_CAPTURE_PATTERN[1]
-            && buf[i + 2] == OGG_CAPTURE_PATTERN[2]
-            && buf[i + 3] == OGG_CAPTURE_PATTERN[3]
+    guard start_pos >= 0 && start_pos <= buf.len else { return -1; }
+    let rest = buf[start_pos..];
+    guard rest.len >= OGG_CAPTURE_LEN else { return -1; }
+    let count = rest.len - (OGG_CAPTURE_LEN - 1);
+    for i in count {
+        if rest[i] == OGG_CAPTURE_PATTERN[0]
+            && rest[i + 1] == OGG_CAPTURE_PATTERN[1]
+            && rest[i + 2] == OGG_CAPTURE_PATTERN[2]
+            && rest[i + 3] == OGG_CAPTURE_PATTERN[3]
         {
-            return i;
+            return start_pos + i;
         }
     }
     return -1;
@@ -147,18 +149,19 @@ fn ogg_next_page(buf: const u8[:], start_pos: i64) -> OggPage, OggPageStatus {
     guard start_pos >= 0 else { return OggPage { .. }, OggPageStatus.Invalid; }
 
     let p = ogg_find_capture(buf, start_pos);
-    guard p >= 0 else { return OggPage { .. }, OggPageStatus.NeedMore; }
-    guard p <= buf.len - OGG_MIN_HEADER_LEN else {
+    guard p >= 0 && p <= buf.len else { return OggPage { .. }, OggPageStatus.NeedMore; }
+    let rest = buf[p..];
+    guard rest.len >= OGG_MIN_HEADER_LEN else {
         return OggPage { offset: p, .. }, OggPageStatus.NeedMore;
     }
-    if buf[p + OGG_HEADER_VERSION_OFFSET] != OGG_STREAM_VERSION {
+    if rest[OGG_HEADER_VERSION_OFFSET] != OGG_STREAM_VERSION {
         return OggPage { offset: p, .. }, OggPageStatus.Invalid;
     }
 
-    let seg_count = buf[p + OGG_HEADER_SEGMENTS_OFFSET];
+    let seg_count = rest[OGG_HEADER_SEGMENTS_OFFSET];
     let seg_len: i64 = seg_count;
     let header_len = OGG_MIN_HEADER_LEN + seg_len;
-    guard header_len <= buf.len - p else {
+    guard header_len <= rest.len else {
         return OggPage {
             offset:        p,
             header_len:    header_len,
@@ -167,9 +170,9 @@ fn ogg_next_page(buf: const u8[:], start_pos: i64) -> OggPage, OggPageStatus {
         }, OggPageStatus.NeedMore;
     }
 
-    let body_len = ogg_sum_lacing(buf[p + OGG_MIN_HEADER_LEN..p + header_len]);
+    let body_len = ogg_sum_lacing(rest[OGG_MIN_HEADER_LEN..header_len]);
     let total_len = header_len + body_len;
-    guard total_len <= buf.len - p else {
+    guard total_len <= rest.len else {
         return OggPage {
             offset:        p,
             header_len:    header_len,
@@ -180,31 +183,26 @@ fn ogg_next_page(buf: const u8[:], start_pos: i64) -> OggPage, OggPageStatus {
         }, OggPageStatus.NeedMore;
     }
 
-    let granule, _ = read_u64le(buf, p + OGG_HEADER_GRANULE_OFFSET);
-    let serial, _ = read_u32le(buf, p + OGG_HEADER_SERIAL_OFFSET);
-    let seq_num, _ = read_u32le(buf, p + OGG_HEADER_SEQ_OFFSET);
-    let checksum, _ = read_u32le(buf, p + OGG_HEADER_CRC_OFFSET);
+    let granule, _ = read_u64le(rest, OGG_HEADER_GRANULE_OFFSET);
+    let serial, _ = read_u32le(rest, OGG_HEADER_SERIAL_OFFSET);
+    let seq_num, _ = read_u32le(rest, OGG_HEADER_SEQ_OFFSET);
+    let checksum, _ = read_u32le(rest, OGG_HEADER_CRC_OFFSET);
     let page = OggPage {
         offset:        p,
         header_len:    header_len,
         body_len:      body_len,
         total_len:     total_len,
-        flags:         buf[p + OGG_HEADER_FLAGS_OFFSET],
+        flags:         rest[OGG_HEADER_FLAGS_OFFSET],
         granule_pos:   granule,
         serial:        serial,
         seq_num:       seq_num,
         checksum:      checksum,
         segment_count: seg_count,
     };
-    if !ogg_verify_page_crc(buf[p..p + total_len]) {
+    if !ogg_verify_page_crc(rest[..total_len]) {
         return page, OggPageStatus.BadCrc;
     }
     return page, OggPageStatus.Found;
-}
-
-fn ogg_has_prefix(data: const u8[:], prefix: const u8[:]) -> bool {
-    guard data.len >= prefix.len else { return false; }
-    return data[..prefix.len] == prefix;
 }
 
 // Identifies the codec of an Ogg beginning-of-stream (BOS) page body from its magic header.
@@ -212,13 +210,13 @@ fn ogg_has_prefix(data: const u8[:], prefix: const u8[:]) -> bool {
 // Example:
 //   ogg_identify_bos_codec("OpusHead...") == OggCodec.Opus
 fn ogg_identify_bos_codec(body: const u8[:]) -> OggCodec {
-    if ogg_has_prefix(body, OGG_OPUS_HEAD_MAGIC) {
+    if has_prefix(body, OGG_OPUS_HEAD_MAGIC) {
         return OggCodec.Opus;
     }
-    if ogg_has_prefix(body, OGG_VORBIS_ID_MAGIC) {
+    if has_prefix(body, OGG_VORBIS_ID_MAGIC) {
         return OggCodec.Vorbis;
     }
-    if ogg_has_prefix(body, OGG_FLAC_BOS_MAGIC) {
+    if has_prefix(body, OGG_FLAC_BOS_MAGIC) {
         return OggCodec.Flac;
     }
     return OggCodec.Unknown;
@@ -230,9 +228,9 @@ fn ogg_identify_bos_codec(body: const u8[:]) -> OggCodec {
 //   let cur, ok = ogg_open_comments(body);
 fn ogg_open_comments(body: const u8[:]) -> OggCommentCursor, bool {
     var pos: i64 = 0;
-    if ogg_has_prefix(body, OGG_OPUS_TAGS_MAGIC) {
+    if has_prefix(body, OGG_OPUS_TAGS_MAGIC) {
         pos = OGG_OPUS_TAGS_MAGIC.len;
-    } else if ogg_has_prefix(body, OGG_VORBIS_COMMENT_MAGIC) {
+    } else if has_prefix(body, OGG_VORBIS_COMMENT_MAGIC) {
         pos = OGG_VORBIS_COMMENT_MAGIC.len;
     } else {
         return OggCommentCursor { .. }, false;
@@ -266,9 +264,9 @@ fn ogg_open_comments(body: const u8[:]) -> OggCommentCursor, bool {
 
 fn ogg_find_byte(buf: const u8[:], start: i64, end: i64, needle: u8) -> i64 {
     guard start >= 0 && end >= start && end <= buf.len else { return -1; }
-    for i in start..end {
-        if buf[i] == needle {
-            return i;
+    for &b, i in buf[start..end] {
+        if b == needle {
+            return start + i;
         }
     }
     return -1;
@@ -330,17 +328,24 @@ enum OggPageCont {
 }
 
 fn pull_page_chunk(st: OggPacketStream&, src: const u8[:]) -> bool {
+    guard st.lacing_pos >= 0 && st.lacing_end >= st.lacing_pos && st.lacing_end <= src.len else {
+        st.err_status = Status.CorruptedData;
+        st.eof = true;
+        return false;
+    }
     var chunk_len: i64 = 0;
+    var consumed:  i64 = 0;
     var ended = false;
-    while st.lacing_pos < st.lacing_end {
-        let seg: i64 = src[st.lacing_pos];
-        st.lacing_pos += 1;
+    for &b in src[st.lacing_pos..st.lacing_end] {
+        consumed += 1;
+        let seg: i64 = b;
         chunk_len += seg;
         if seg < 255 {
             ended = true;
             break;
         }
     }
+    st.lacing_pos += consumed;
     guard chunk_len <= st.page_end - st.page_body_pos else {
         st.err_status = Status.CorruptedData;
         st.eof = true;
@@ -359,8 +364,15 @@ fn fetch_next_serial_page(
     src:  const u8[:],
     cont: OggPageCont,
 ) -> bool {
+    guard st.next_page_pos >= 0 && st.next_page_pos <= src.len else {
+        st.err_status = Status.NeedMore;
+        st.eof = true;
+        return false;
+    }
     var pos = st.next_page_pos;
-    while pos < src.len {
+    let max_pages = (src.len - pos) / OGG_MIN_HEADER_LEN + 1;
+    for _ in max_pages {
+        guard pos < src.len else { break; }
         let page, pst = ogg_next_page(src, pos);
         if pst == OggPageStatus.BadCrc || pst == OggPageStatus.Invalid {
             st.err_status = Status.CorruptedData;
@@ -426,12 +438,16 @@ fn read_bytes(st: OggPacketStream&, src: const u8[:], dst: u8[:]) -> bool {
     }
 
     var written: i64 = 0;
-    while written < dst.len {
-        guard st.ensure_chunk(src) else { return false; }
-        let take = min(dst.len - written, st.chunk_end - st.chunk_pos);
-        for i in take {
-            dst[written + i] = src[st.chunk_pos + i];
+    for _ in dst.len {
+        if written >= dst.len {
+            break;
         }
+        guard st.ensure_chunk(src) else { return false; }
+        guard st.chunk_pos >= 0 && st.chunk_end <= src.len else { return false; }
+        let src_rem = src[st.chunk_pos..st.chunk_end];
+        let dst_rem = dst[written..];
+        let take = min(dst_rem.len, src_rem.len);
+        dst_rem[..take].copy_from(src_rem[..take]);
         st.chunk_pos += take;
         written += take;
     }
@@ -487,9 +503,14 @@ fn copy_current_packet<B>(st: OggPacketStream&, src: const u8[:], out: B&) -> St
 
     loop {
         if st.chunk_pos < st.chunk_end {
-            let n = st.chunk_end - st.chunk_pos;
-            guard out.cap - out.len >= n else { return Status.BufferTooSmall; }
-            out.append(src[st.chunk_pos..st.chunk_end]);
+            guard st.chunk_pos >= 0 && st.chunk_end <= src.len else {
+                return Status.CorruptedData;
+            }
+            let chunk = src[st.chunk_pos..st.chunk_end];
+            guard out.cap - out.len >= chunk.len else {
+                return Status.BufferTooSmall;
+            }
+            out.append(chunk);
             st.chunk_pos = st.chunk_end;
         }
         if st.packet_ended {
@@ -536,11 +557,14 @@ fn ogg_stream_vorbis_comments<B>(
         var key_too_long = false;
         while consumed < elen {
             guard st.ensure_chunk(src) else { return ogg_stream_err(st); }
-            let avail = min(elen - consumed, st.chunk_end - st.chunk_pos);
+            guard st.chunk_pos >= 0 && st.chunk_end >= st.chunk_pos && st.chunk_end <= src.len else {
+                return Status.CorruptedData;
+            }
+            let src_rem = src[st.chunk_pos..st.chunk_end];
+            let avail = min(elen - consumed, src_rem.len);
             var matched = false;
             var take = avail;
-            for j in avail {
-                let ch = src[st.chunk_pos + j];
+            for &ch, j in src_rem[..avail] {
                 if ch == '=' {
                     matched = true;
                     take = j + 1;
@@ -574,8 +598,12 @@ fn ogg_stream_vorbis_comments<B>(
             var pic_ok = true;
             while rem > 0 {
                 guard st.ensure_chunk(src) else { return ogg_stream_err(st); }
-                let take = min(rem, st.chunk_end - st.chunk_pos);
-                let chunk = src[st.chunk_pos..st.chunk_pos + take];
+                guard st.chunk_pos >= 0 && st.chunk_end >= st.chunk_pos && st.chunk_end <= src.len else {
+                    return Status.CorruptedData;
+                }
+                let src_rem = src[st.chunk_pos..st.chunk_end];
+                let take = min(rem, src_rem.len);
+                let chunk = src_rem[..take];
                 st.chunk_pos += take;
                 rem -= take;
                 if pic_ok && !flac_b64_feed_picture(b64, chunk, pic, meta, cover_out, state) {
@@ -595,8 +623,14 @@ fn ogg_stream_vorbis_comments<B>(
         var val_read: i64 = 0;
         while val_read < copy_len {
             guard st.ensure_chunk(src) else { return ogg_stream_err(st); }
-            let take = min(copy_len - val_read, st.chunk_end - st.chunk_pos);
-            val_buf.append(src[st.chunk_pos..st.chunk_pos + take]);
+            guard st.chunk_pos >= 0 && st.chunk_end >= st.chunk_pos && st.chunk_end <= src.len else {
+                return Status.CorruptedData;
+            }
+            let src_rem = src[st.chunk_pos..st.chunk_end];
+            let take = min(copy_len - val_read, src_rem.len);
+            if take > 0 && val_buf.cap - val_buf.len >= take {
+                val_buf.append(src_rem[..take]);
+            }
             st.chunk_pos += take;
             val_read += take;
         }
@@ -622,8 +656,12 @@ fn ogg_stream_flac_picture<B>(
     var ok = true;
     while rem > 0 {
         guard st.ensure_chunk(src) else { return ogg_stream_err(st); }
-        let take = min(rem, st.chunk_end - st.chunk_pos);
-        let chunk = src[st.chunk_pos..st.chunk_pos + take];
+        guard st.chunk_pos >= 0 && st.chunk_end >= st.chunk_pos && st.chunk_end <= src.len else {
+            return Status.CorruptedData;
+        }
+        let src_rem = src[st.chunk_pos..st.chunk_end];
+        let take = min(rem, src_rem.len);
+        let chunk = src_rem[..take];
         st.chunk_pos += take;
         rem -= take;
         if ok && !pic.feed(chunk, meta, cover_out, state) {
@@ -679,7 +717,7 @@ fn ogg_parse_bos_header(
         guard bos_body[5] == 1 && bos_body[6] == 0 else {
             return codec, 0, Status.UnsupportedFormat;
         }
-        guard ogg_has_prefix(bos_body[9..], FLAC_MAGIC) else {
+        guard has_prefix(bos_body[9..], FLAC_MAGIC) else {
             return codec, 0, Status.CorruptedData;
         }
         let extra_u16, _ = read_u16be(bos_body, 7);
@@ -729,22 +767,27 @@ fn ogg_read_into<B>(
     }
 
     if src.len < OGG_CAPTURE_LEN {
-        if src.len > 0 && src != OGG_CAPTURE_PATTERN[..src.len] {
+        if !has_prefix(OGG_CAPTURE_PATTERN, src) {
             return Status.InvalidFormat;
         }
         return Status.NeedMore;
     }
-    guard src[..OGG_CAPTURE_LEN] == OGG_CAPTURE_PATTERN else { return Status.InvalidFormat; }
+    guard has_prefix(src, OGG_CAPTURE_PATTERN) else { return Status.InvalidFormat; }
 
     let bos_page, bos_st = ogg_next_page(src, 0);
     if bos_st == OggPageStatus.NeedMore {
         return Status.NeedMore;
     }
-    guard bos_st == OggPageStatus.Found && bos_page.offset == 0 else {
+    guard bos_st == OggPageStatus.Found
+        && bos_page.offset == 0
+        && bos_page.header_len >= 0
+        && bos_page.total_len >= bos_page.header_len
+        && bos_page.total_len <= src.len
+    else {
         return Status.CorruptedData;
     }
 
-    let bos_body = src[bos_page.offset + bos_page.header_len..bos_page.offset + bos_page.total_len];
+    let bos_body = src[bos_page.header_len..bos_page.total_len];
     let codec, extra_pkts, bos_parse_st = ogg_parse_bos_header(bos_body, meta);
     guard bos_parse_st.ok() else { return bos_parse_st; }
 
@@ -823,8 +866,8 @@ fn ogg_frame_packet_in_place<B>(
     next_seqno:  u32&,
     granule_pos: u64,
 ) -> Status {
+    guard pkt_base >= 0 && pkt_base <= out.len else { return Status.InvalidFormat; }
     let pkt_len = out.len - pkt_base;
-    guard pkt_len >= 0 else { return Status.InvalidFormat; }
     let total_segs = (pkt_len / OGG_MAX_SEGMENTS) + 1;
     let num_pages = (total_segs + OGG_MAX_SEGMENTS - 1) / OGG_MAX_SEGMENTS;
     let total_hdr_bytes = num_pages * OGG_MIN_HEADER_LEN + total_segs;
@@ -833,55 +876,68 @@ fn ogg_frame_packet_in_place<B>(
     for _ in total_hdr_bytes {
         out.push(0);
     }
-    var k = pkt_len - 1;
-    while k >= 0 {
-        out[pkt_base + total_hdr_bytes + k] = out[pkt_base + k];
-        k -= 1;
+    var work = out[pkt_base..];
+    guard total_hdr_bytes >= 0 && pkt_len <= work.len - total_hdr_bytes else {
+        return Status.InvalidFormat;
+    }
+    for i in pkt_len {
+        let k = pkt_len - 1 - i;
+        work[total_hdr_bytes + k] = work[k];
     }
 
-    var dst = pkt_base;
-    var src_p = pkt_base + total_hdr_bytes;
+    var dst: i64 = 0;
+    var src_p = total_hdr_bytes;
     var rem_bytes = pkt_len;
     var rem_segs = total_segs;
     for p_idx in num_pages {
         let page_off = dst;
         let segs_here = min(rem_segs, OGG_MAX_SEGMENTS);
+        let hdr_len = OGG_MIN_HEADER_LEN + segs_here;
+        guard segs_here >= 0 && dst >= 0 && hdr_len <= work.len - dst else {
+            return Status.InvalidFormat;
+        }
         let is_first = p_idx == 0;
         let is_last = p_idx == num_pages - 1;
         let flags: u8  = if is_first { 0 } else { OGG_FLAG_CONTINUED };
         let gran:  u64 = if is_last { granule_pos } else { 0 };
 
-        out[dst] = 'O';
-        out[dst + 1] = 'g';
-        out[dst + 2] = 'g';
-        out[dst + 3] = 'S';
-        out[dst + 4] = OGG_STREAM_VERSION;
-        out[dst + 5] = flags;
-        let _ = patch_u64le(out[..], dst + OGG_HEADER_GRANULE_OFFSET, gran);
-        let _ = patch_u32le(out[..], dst + OGG_HEADER_SERIAL_OFFSET, serial);
-        let _ = patch_u32le(out[..], dst + OGG_HEADER_SEQ_OFFSET, next_seqno);
-        let _ = patch_u32le(out[..], dst + OGG_HEADER_CRC_OFFSET, 0);
-        out[dst + OGG_HEADER_SEGMENTS_OFFSET] = segs_here as! u8;
-        dst += OGG_MIN_HEADER_LEN;
-        next_seqno += 1;
+        var hdr = work[dst..dst + hdr_len];
+        hdr[0] = 'O';
+        hdr[1] = 'g';
+        hdr[2] = 'g';
+        hdr[3] = 'S';
+        hdr[4] = OGG_STREAM_VERSION;
+        hdr[5] = flags;
+        let _ = patch_u64le(hdr, OGG_HEADER_GRANULE_OFFSET, gran);
+        let _ = patch_u32le(hdr, OGG_HEADER_SERIAL_OFFSET, serial);
+        let _ = patch_u32le(hdr, OGG_HEADER_SEQ_OFFSET, next_seqno);
+        let _ = patch_u32le(hdr, OGG_HEADER_CRC_OFFSET, 0);
+        hdr[OGG_HEADER_SEGMENTS_OFFSET] = segs_here as! u8;
 
+        var lacing = hdr[OGG_MIN_HEADER_LEN..];
         var body_here: i64 = 0;
-        for s in segs_here {
-            let is_final_seg = is_last && (s == segs_here - 1);
+        for s in lacing.len {
+            let is_final_seg = is_last && (s == lacing.len - 1);
             let seg_len: i64 = if is_final_seg { rem_bytes - body_here } else { OGG_MAX_SEGMENTS };
-            out[dst] = seg_len as! u8;
-            dst += 1;
+            lacing[s] = seg_len as! u8;
             body_here += seg_len;
         }
+        dst += hdr_len;
+        next_seqno += 1;
         rem_segs -= segs_here;
 
-        for j in body_here {
-            out[dst + j] = out[src_p + j];
+        guard body_here >= 0 && src_p >= dst && body_here <= work.len - src_p else {
+            return Status.InvalidFormat;
+        }
+        if dst != src_p {
+            for j in body_here {
+                work[dst + j] = work[src_p + j];
+            }
         }
         dst += body_here;
         src_p += body_here;
         rem_bytes -= body_here;
-        guard ogg_write_page_crc(out[page_off..dst]) else { return Status.InvalidFormat; }
+        guard ogg_write_page_crc(work[page_off..dst]) else { return Status.InvalidFormat; }
     }
     return Status.Ok;
 }
@@ -893,29 +949,41 @@ fn ogg_copy_tail_pages<B>(
     next_seqno: u32&,
     out:        B&,
 ) -> Status {
+    guard start_pos >= 0 && start_pos <= src.len else { return Status.InvalidFormat; }
     var pos = start_pos;
-    while pos < src.len {
+    let max_pages = (src.len - pos) / OGG_MIN_HEADER_LEN + 1;
+    for _ in max_pages {
+        guard pos < src.len else { break; }
         let page, pst = ogg_next_page(src, pos);
         if pst == OggPageStatus.NeedMore {
             return Status.NeedMore;
         }
-        guard pst == OggPageStatus.Found && page.offset == pos else {
+        guard pst == OggPageStatus.Found
+            && page.offset == pos
+            && page.total_len >= OGG_MIN_HEADER_LEN
+            && page.total_len <= src.len - pos
+        else {
             return Status.CorruptedData;
         }
-        guard out.cap - out.len >= page.total_len else { return Status.BufferTooSmall; }
         let out_off = out.len;
-        out.append(src[page.offset..page.offset + page.total_len]);
+        let page_slice = src[pos..pos + page.total_len];
+        guard out.cap - out.len >= page_slice.len else {
+            return Status.BufferTooSmall;
+        }
+        out.append(page_slice);
         if page.serial == bos_serial {
             let expected_seq = next_seqno;
             next_seqno += 1;
             if page.seq_num != expected_seq {
-                let _ = patch_u32le(out[..], out_off + OGG_HEADER_SEQ_OFFSET, expected_seq);
-                guard ogg_write_page_crc(out[out_off..out.len]) else {
+                guard out_off >= 0 && out_off <= out.len else { return Status.CorruptedData; }
+                var page_out = out[out_off..];
+                let _ = patch_u32le(page_out, OGG_HEADER_SEQ_OFFSET, expected_seq);
+                guard ogg_write_page_crc(page_out) else {
                     return Status.CorruptedData;
                 }
             }
         }
-        pos = page.offset + page.total_len;
+        pos += page.total_len;
     }
     return Status.Ok;
 }
@@ -963,15 +1031,24 @@ fn ogg_emit_same_page_remainder<B>(
 
 fn ogg_peek_packet_magic7(st: OggPacketStream&, src: const u8[:], out: u8[..7]&) -> Status {
     out.clear();
-    while out.len < 7 {
+    for _ in 7 {
+        if out.len >= 7 {
+            break;
+        }
         if !st.ensure_chunk(src) {
             if st.err_status != Status.Ok {
                 return st.err_status;
             }
             return Status.Ok;
         }
-        let take = min(7 - out.len, st.chunk_end - st.chunk_pos);
-        out.append(src[st.chunk_pos..st.chunk_pos + take]);
+        guard st.chunk_pos >= 0 && st.chunk_end >= st.chunk_pos && st.chunk_end <= src.len else {
+            return Status.CorruptedData;
+        }
+        let src_rem = src[st.chunk_pos..st.chunk_end];
+        let take = min(7 - out.len, src_rem.len);
+        if take > 0 && out.cap - out.len >= take {
+            out.append(src_rem[..take]);
+        }
         st.chunk_pos += take;
     }
     return Status.Ok;
@@ -1045,10 +1122,10 @@ fn ogg_emit_flac_meta_packet<B>(
     out:         B&,
 ) -> Status {
     guard payload_len <= FLAC_MAX_BLK_LEN else { return Status.UnsupportedFormat; }
-    out[pkt_base] = btype_flags;
-    guard patch_u24be(out[..], pkt_base + 1, payload_len as! u32) else {
-        return Status.BufferTooSmall;
-    }
+    guard pkt_base >= 0 && pkt_base <= out.len - 4 else { return Status.BufferTooSmall; }
+    var hdr = out[pkt_base..pkt_base + 4];
+    hdr[0] = btype_flags;
+    let _ = patch_u24be(hdr, 1, payload_len as! u32);
     return ogg_frame_packet_in_place(out, pkt_base, serial, next_seqno, 0);
 }
 
@@ -1096,7 +1173,9 @@ fn ogg_rewrite_flac<B>(
             && btype != FLAC_BLK_PADDING
         {
             let pkt_base = out.len;
-            guard out.cap - out.len >= 4 else { return Status.BufferTooSmall; }
+            guard out.cap - out.len >= 4 else {
+                return Status.BufferTooSmall;
+            }
             out.push(btype);
             out.append(hdr4[1..4]);
             let cst = st.copy_current_packet(src, out);
@@ -1142,9 +1221,12 @@ fn ogg_rewrite_flac<B>(
         new_extra += 1;
     }
 
-    let _ = patch_u16be(out[..], out_bos_off + bos_hdr_len + 7, new_extra);
-    let bos_end = out_bos_off + bos_total_len;
-    guard bos_end <= out.len && ogg_write_page_crc(out[out_bos_off..bos_end]) else {
+    guard out_bos_off >= 0 && bos_total_len >= 0 && bos_total_len <= out.len - out_bos_off else {
+        return Status.CorruptedData;
+    }
+    var bos_out = out[out_bos_off..out_bos_off + bos_total_len];
+    let _ = patch_u16be(bos_out, bos_hdr_len + 7, new_extra);
+    guard ogg_write_page_crc(bos_out) else {
         return Status.CorruptedData;
     }
     let rst = ogg_emit_same_page_remainder(st, src, serial, next_seqno, out);
@@ -1175,29 +1257,35 @@ fn ogg_rewrite_comments<B>(
     }
 
     if src.len < OGG_CAPTURE_LEN {
-        if src.len > 0 && src != OGG_CAPTURE_PATTERN[..src.len] {
+        if !has_prefix(OGG_CAPTURE_PATTERN, src) {
             return Status.InvalidFormat;
         }
         return Status.NeedMore;
     }
-    guard src[..OGG_CAPTURE_LEN] == OGG_CAPTURE_PATTERN else { return Status.InvalidFormat; }
+    guard has_prefix(src, OGG_CAPTURE_PATTERN) else { return Status.InvalidFormat; }
 
     let bos_page, bos_st = ogg_next_page(src, 0);
     if bos_st == OggPageStatus.NeedMore {
         return Status.NeedMore;
     }
-    guard bos_st == OggPageStatus.Found && bos_page.offset == 0 else {
+    guard bos_st == OggPageStatus.Found
+        && bos_page.offset == 0
+        && bos_page.header_len >= 0
+        && bos_page.total_len >= bos_page.header_len
+        && bos_page.total_len <= src.len
+    else {
         return Status.CorruptedData;
     }
 
-    let bos_body = src[bos_page.offset + bos_page.header_len..bos_page.offset + bos_page.total_len];
+    let bos_body = src[bos_page.header_len..bos_page.total_len];
     var dummy_meta = TagMeta { .. };
     let codec, extra_pkts, bos_parse_st = ogg_parse_bos_header(bos_body, dummy_meta);
     guard bos_parse_st.ok() else { return bos_parse_st; }
 
-    guard out.cap - out.len >= bos_page.total_len else { return Status.BufferTooSmall; }
     let out_bos_off = out.len;
-    out.append(src[0..bos_page.total_len]);
+    let bos_slice = src[..bos_page.total_len];
+    guard out.cap - out.len >= bos_slice.len else { return Status.BufferTooSmall; }
+    out.append(bos_slice);
 
     var st = ogg_init_stream(src, bos_page);
     var next_seqno: u32 = bos_page.seq_num + 1;

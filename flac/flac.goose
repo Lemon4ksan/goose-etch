@@ -11,6 +11,7 @@ import core.encoding;
 import core.tag_bag;
 
 const FLAC_MAGIC:              const u8[:] = "fLaC";
+const FLAC_MAGIC_LEN:          i64         = 4;
 const FLAC_BLK_STREAMINFO:     u8          = 0;
 const FLAC_BLK_PADDING:        u8          = 1;
 const FLAC_BLK_APPLICATION:    u8          = 2;
@@ -34,84 +35,6 @@ struct FlacVorbisState {
     artist_primary: bool = false,
     year_primary:   bool = false,
     cover_is_front: bool = false,
-}
-
-// Sniffs JPEG, PNG, WebP, GIF, or BMP magic bytes from image payload `data`.
-fn flac_sniff_picture_mime(data: const u8[:]) -> PictureMime {
-    if data.len >= 3 && data[0] == 0xFF && data[1] == 0xD8 && data[2] == 0xFF {
-        return PictureMime.Jpeg;
-    }
-    if data.len >= 8
-        && data[0] == 0x89
-        && data[1] == 'P'
-        && data[2] == 'N'
-        && data[3] == 'G'
-        && data[4] == 0x0D
-        && data[5] == 0x0A
-        && data[6] == 0x1A
-        && data[7] == 0x0A
-    {
-        return PictureMime.Png;
-    }
-    if data.len >= 12
-        && data[0] == 'R'
-        && data[1] == 'I'
-        && data[2] == 'F'
-        && data[3] == 'F'
-        && data[8] == 'W'
-        && data[9] == 'E'
-        && data[10] == 'B'
-        && data[11] == 'P'
-    {
-        return PictureMime.Webp;
-    }
-    if data.len >= 6
-        && data[0] == 'G'
-        && data[1] == 'I'
-        && data[2] == 'F'
-        && data[3] == '8'
-        && (data[4] == '7' || data[4] == '9')
-        && data[5] == 'a'
-    {
-        return PictureMime.Gif;
-    }
-    if data.len >= 2 && data[0] == 'B' && data[1] == 'M' {
-        return PictureMime.Bmp;
-    }
-    return PictureMime.Other;
-}
-
-fn flac_resolve_picture_mime(mime_raw: const u8[:], img_bytes: const u8[:]) -> PictureMime {
-    if ascii_ieq(mime_raw, "image/jpeg")
-        || ascii_ieq(mime_raw, "image/jpg")
-        || ascii_ieq(mime_raw, "jpg")
-        || ascii_ieq(mime_raw, "jpeg")
-    {
-        return PictureMime.Jpeg;
-    }
-    if ascii_ieq(mime_raw, "image/png") || ascii_ieq(mime_raw, "png") {
-        return PictureMime.Png;
-    }
-    if ascii_ieq(mime_raw, "image/webp") || ascii_ieq(mime_raw, "webp") {
-        return PictureMime.Webp;
-    }
-    if ascii_ieq(mime_raw, "image/gif") || ascii_ieq(mime_raw, "gif") {
-        return PictureMime.Gif;
-    }
-    if ascii_ieq(mime_raw, "image/bmp")
-        || ascii_ieq(mime_raw, "image/x-ms-bmp")
-        || ascii_ieq(mime_raw, "bmp")
-    {
-        return PictureMime.Bmp;
-    }
-    if ascii_ieq(mime_raw, "image/svg+xml") || ascii_ieq(mime_raw, "svg") {
-        return PictureMime.Svg;
-    }
-    let sniffed = flac_sniff_picture_mime(img_bytes);
-    if sniffed != PictureMime.Other {
-        return sniffed;
-    }
-    return PictureMime.Other;
 }
 
 // Parses a 34-byte FLAC STREAMINFO payload into `meta` (sample rate, channels, bit depth, duration).
@@ -142,44 +65,6 @@ fn flac_parse_streaminfo(si: const u8[:], meta: TagMeta&) -> bool {
     }
     meta.found = true;
     return true;
-}
-
-fn flac_parse_u16_dec(s: const u8[:], pos: i64&) -> u16, bool {
-    var i = pos;
-    while i < s.len && (s[i] == ' ' || s[i] == '\t') {
-        i += 1;
-    }
-    var val: u32 = 0;
-    var saw = false;
-    while i < s.len && s[i] >= '0' && s[i] <= '9' {
-        saw = true;
-        val = val * 10 + (s[i] - '0');
-        if val > 65535 {
-            val = 65535;
-        }
-        i += 1;
-    }
-    pos = i;
-    guard saw else { return 0, false; }
-    return val as! u16, true;
-}
-
-fn flac_parse_u16_pair(s: const u8[:]) -> u16, u16, bool {
-    var pos: i64 = 0;
-    let first, ok1 = flac_parse_u16_dec(s, pos);
-    guard ok1 else { return 0, 0, false; }
-    while pos < s.len && (s[pos] == ' ' || s[pos] == '\t') {
-        pos += 1;
-    }
-    var second: u16 = 0;
-    if pos < s.len && s[pos] == '/' {
-        pos += 1;
-        let s2, ok2 = flac_parse_u16_dec(s, pos);
-        if ok2 {
-            second = s2;
-        }
-    }
-    return first, second, true;
 }
 
 fn flac_normalize_text_slice(raw: const u8[:], scratch: u8[..1024]&) -> const u8[:] {
@@ -276,7 +161,7 @@ fn flac_apply_vorbis_kv(
             meta.found = true;
         }
     } else if ascii_ieq(key, "TRACKNUMBER") {
-        let num, total, ok = flac_parse_u16_pair(val);
+        let num, total, ok = parse_u16_pair(val);
         if ok && num > 0 && meta.track_num == 0 {
             meta.track_num = num;
             meta.found = true;
@@ -286,13 +171,13 @@ fn flac_apply_vorbis_kv(
             meta.found = true;
         }
     } else if ascii_ieq(key, "TRACKTOTAL") || ascii_ieq(key, "TOTALTRACKS") {
-        let total, _, ok = flac_parse_u16_pair(val);
+        let total, _, ok = parse_u16_pair(val);
         if ok && total > 0 && meta.track_total == 0 {
             meta.track_total = total;
             meta.found = true;
         }
     } else if ascii_ieq(key, "DISCNUMBER") {
-        let num, total, ok = flac_parse_u16_pair(val);
+        let num, total, ok = parse_u16_pair(val);
         if ok && num > 0 && meta.disc_num == 0 {
             meta.disc_num = num;
             meta.found = true;
@@ -302,13 +187,13 @@ fn flac_apply_vorbis_kv(
             meta.found = true;
         }
     } else if ascii_ieq(key, "DISCTOTAL") || ascii_ieq(key, "TOTALDISCS") {
-        let total, _, ok = flac_parse_u16_pair(val);
+        let total, _, ok = parse_u16_pair(val);
         if ok && total > 0 && meta.disc_total == 0 {
             meta.disc_total = total;
             meta.found = true;
         }
     } else if ascii_ieq(key, "BPM") {
-        let bpm, _, ok = flac_parse_u16_pair(val);
+        let bpm, _, ok = parse_u16_pair(val);
         if ok && bpm > 0 && meta.bpm == 0 {
             meta.bpm = bpm;
             meta.found = true;
@@ -368,6 +253,21 @@ fn feed_u32(p: FlacPicStreamParser&, b: u8) -> u32, bool {
     return 0, false;
 }
 
+inline fn step_skip(p: FlacPicStreamParser&, avail: i64, next: FlacPicPhase) -> i64 {
+    let rem = p.rem;
+    if rem <= 0 {
+        p.phase = FlacPicPhase.Failed;
+        return 0;
+    }
+    let take = min(rem, avail);
+    p.bytes_seen += take;
+    p.rem = rem - take;
+    if p.rem == 0 {
+        p.phase = next;
+    }
+    return take;
+}
+
 fn flac_clear_cover<B>(meta: TagMeta&, cover_out: B&, state: FlacVorbisState&) {
     cover_out.resize(0);
     meta.has_picture = false;
@@ -383,7 +283,9 @@ fn feed<B>(
     state:     FlacVorbisState&,
 ) -> bool {
     var i: i64 = 0;
-    while i < chunk.len {
+    for _ in chunk.len {
+        guard i >= 0 && i < chunk.len else { break; }
+        let rest = chunk[i..];
         match p.phase {
             ReadPicType => {
                 let v, ready = p.feed_u32(chunk[i]);
@@ -405,15 +307,20 @@ fn feed<B>(
                 }
             },
             ReadMime => {
-                let take = min(p.rem, chunk.len - i);
-                for j in take {
+                let rem = p.rem;
+                guard rem > 0 else {
+                    p.phase = FlacPicPhase.Failed;
+                    return false;
+                }
+                let take = min(rem, rest.len);
+                for &b in rest[..take] {
                     if p.mime_buf.len < p.mime_buf.cap {
-                        p.mime_buf.push(chunk[i + j]);
+                        p.mime_buf.push(b);
                     }
                 }
                 i += take;
                 p.bytes_seen += take;
-                p.rem -= take;
+                p.rem = rem - take;
                 if p.rem == 0 {
                     p.phase = FlacPicPhase.ReadDescLen;
                 }
@@ -428,13 +335,9 @@ fn feed<B>(
                 }
             },
             SkipDesc => {
-                let take = min(p.rem, chunk.len - i);
+                let take = p.step_skip(rest.len, FlacPicPhase.ReadWidth);
+                guard take > 0 else { return false; }
                 i += take;
-                p.bytes_seen += take;
-                p.rem -= take;
-                if p.rem == 0 {
-                    p.phase = FlacPicPhase.ReadWidth;
-                }
             },
             ReadWidth => {
                 let v, ready = p.feed_u32(chunk[i]);
@@ -456,13 +359,9 @@ fn feed<B>(
                 }
             },
             SkipColorInfo => {
-                let take = min(p.rem, chunk.len - i);
+                let take = p.step_skip(rest.len, FlacPicPhase.ReadDataLen);
+                guard take > 0 else { return false; }
                 i += take;
-                p.bytes_seen += take;
-                p.rem -= take;
-                if p.rem == 0 {
-                    p.phase = FlacPicPhase.ReadDataLen;
-                }
             },
             ReadDataLen => {
                 let v, ready = p.feed_u32(chunk[i]);
@@ -496,28 +395,29 @@ fn feed<B>(
                 }
             },
             CopyImage => {
-                let take = min(p.rem, chunk.len - i);
+                let rem = p.rem;
+                guard rem > 0 else {
+                    p.phase = FlacPicPhase.Failed;
+                    return false;
+                }
+                let take = min(rem, rest.len);
                 guard cover_out.cap - cover_out.len >= take else {
                     p.phase = FlacPicPhase.Failed;
                     flac_clear_cover(meta, cover_out, state);
                     return false;
                 }
-                cover_out.append(chunk[i..i + take]);
+                cover_out.append(rest[..take]);
                 i += take;
                 p.bytes_seen += take;
-                p.rem -= take;
+                p.rem = rem - take;
                 if p.rem == 0 {
                     p.phase = FlacPicPhase.Done;
                 }
             },
             SkipImage => {
-                let take = min(p.rem, chunk.len - i);
+                let take = p.step_skip(rest.len, FlacPicPhase.Done);
+                guard take > 0 else { return false; }
                 i += take;
-                p.bytes_seen += take;
-                p.rem -= take;
-                if p.rem == 0 {
-                    p.phase = FlacPicPhase.Done;
-                }
             },
             Done => {
                 return true;
@@ -551,7 +451,7 @@ fn finish<B>(
     }
 
     let img_slice: const u8[:] = if p.cover_started { cover_out[..] } else { "" };
-    let resolved_mime = flac_resolve_picture_mime(p.mime_buf[..], img_slice);
+    let resolved_mime = resolve_picture_mime(p.mime_buf[..], img_slice);
     let ptype_u8: u8 = if p.pic_type <= 255 { p.pic_type as! u8 } else { PIC_OTHER };
     let _ = bag.set_picture(PicMeta {
         mime:     resolved_mime,
@@ -641,10 +541,13 @@ fn flac_b64_feed_picture<B>(
 ) -> bool {
     var pos: i64       = 0;
     var dec: u8[..256] = [];
-    while pos < chunk.len {
-        let take = min(128, chunk.len - pos);
+    let steps = (chunk.len + 127) / 128;
+    for _ in steps {
+        guard pos >= 0 && pos < chunk.len else { break; }
+        let rest = chunk[pos..];
+        let take = min(128, rest.len);
         dec.clear();
-        guard b64.feed(chunk[pos..pos + take], dec) else { return false; }
+        guard b64.feed(rest[..take], dec) else { return false; }
         if dec.len > 0 {
             guard pic.feed(dec[..], meta, cover_out, state) else { return false; }
         }
@@ -676,10 +579,9 @@ fn flac_b64_finish_picture<B>(
     return pic.finish(bag, meta, cover_out, state);
 }
 
-fn flac_find_eq(buf: const u8[:], start: i64, end: i64) -> i64 {
-    guard start >= 0 && end >= start && end <= buf.len else { return -1; }
-    for i in start..end {
-        if buf[i] == '=' {
+fn flac_find_eq(buf: const u8[:]) -> i64 {
+    for &b, i in buf {
+        if b == '=' {
             return i;
         }
     }
@@ -708,20 +610,22 @@ fn flac_parse_vorbis_comment_with_state<B>(
     guard cnt <= (src.len - pos) / 4 else { return Status.CorruptedData; }
 
     for _ in cnt {
+        guard pos >= 0 && pos <= src.len - 4 else { break; }
         let elen_u32, ok_el = read_u32le(src, pos);
         guard ok_el else { break; }
         let estart = pos + 4;
+        let rest = src[estart..];
         let elen: i64 = elen_u32;
-        guard elen <= src.len - estart else { break; }
-        let eend = estart + elen;
-        pos = eend;
+        guard elen >= 0 && elen <= rest.len else { break; }
+        let entry = rest[..elen];
+        pos = estart + elen;
 
-        let eq = flac_find_eq(src, estart, eend);
-        if eq <= estart {
+        let eq = flac_find_eq(entry);
+        if eq <= 0 || eq >= entry.len {
             continue;
         }
-        let key = src[estart..eq];
-        let val = src[eq + 1..eend];
+        let key = entry[..eq];
+        let val = entry[eq + 1..];
         if ascii_ieq(key, FLAC_PIC_KEY) {
             var b64 = B64Decoder { .. };
             var pic = FlacPicStreamParser { .. };
@@ -757,7 +661,7 @@ fn flac_pick_cover_mime_str(cover_mime: PictureMime, cover_bytes: const u8[:]) -
     if s.len > 0 {
         return s;
     }
-    let sniffed = flac_sniff_picture_mime(cover_bytes).mime_str();
+    let sniffed = sniff_picture_mime(cover_bytes).mime_str();
     if sniffed.len > 0 {
         return sniffed;
     }
@@ -806,36 +710,47 @@ struct B64StreamEncoder {
 
 fn feed<B>(enc: B64StreamEncoder&, src: const u8[:], out: B&) -> bool {
     var pos: i64 = 0;
-    if enc.rem_n > 0 {
-        while enc.rem_n < 3 && pos < src.len {
-            enc.rem[enc.rem_n] = src[pos];
-            enc.rem_n += 1;
-            pos += 1;
+    let rn: i64 = enc.rem_n;
+    guard rn >= 0 && rn < 3 else { return false; }
+    if rn > 0 {
+        let need = 3 - rn;
+        let take = min(need, src.len);
+        for j in take {
+            let idx = rn + j;
+            guard idx >= 0 && idx < 3 else { return false; }
+            enc.rem[idx] = src[j];
         }
-        if enc.rem_n == 3 {
-            guard b64_encode(enc.rem[..], out) else { return false; }
-            enc.rem_n = 0;
+        let new_rn = rn + take;
+        if new_rn < 3 {
+            enc.rem_n = new_rn as! u8;
+            return true;
         }
+        guard b64_encode(enc.rem[..], out) else { return false; }
+        enc.rem_n = 0;
+        pos = take;
     }
-    let avail = src.len - pos;
-    let aligned = (avail / 3) * 3;
+    guard pos >= 0 && pos <= src.len else { return false; }
+    let tail = src[pos..];
+    let aligned = (tail.len / 3) * 3;
+    guard aligned >= 0 && aligned <= tail.len else { return false; }
     if aligned > 0 {
-        guard b64_encode(src[pos..pos + aligned], out) else { return false; }
-        pos += aligned;
+        guard b64_encode(tail[..aligned], out) else { return false; }
     }
-    while pos < src.len {
-        enc.rem[enc.rem_n] = src[pos];
-        enc.rem_n += 1;
-        pos += 1;
+    let left = tail[aligned..];
+    guard left.len <= 3 else { return false; }
+    for j in left.len {
+        enc.rem[j] = left[j];
     }
+    enc.rem_n = left.len as! u8;
     return true;
 }
 
 fn finish<B>(enc: B64StreamEncoder&, out: B&) -> bool {
-    if enc.rem_n == 0 {
+    let n: i64 = enc.rem_n;
+    if n == 0 {
         return true;
     }
-    let n: i64 = enc.rem_n;
+    guard n > 0 && n <= 3 else { return false; }
     enc.rem_n = 0;
     return b64_encode(enc.rem[..n], out);
 }
@@ -883,21 +798,7 @@ fn flac_emit_kv<B>(key: const u8[:], val: const u8[:], count: u32&, out: B&) -> 
 
 fn flac_emit_u16_kv<B>(key: const u8[:], val: u16, count: u32&, out: B&) -> bool {
     var num_buf: u8[..16] = [];
-    if val == 0 {
-        num_buf.push('0');
-    } else {
-        var tmp: u8[..8] = [];
-        var n:   u16     = val;
-        while n > 0 {
-            tmp.push(('0' + (n % 10)) as! u8);
-            n /= 10;
-        }
-        var j = tmp.len - 1;
-        while j >= 0 {
-            num_buf.push(tmp[j]);
-            j -= 1;
-        }
-    }
+    guard push_u16_dec(num_buf, val) else { return false; }
     return flac_emit_kv(key, num_buf[..], count, out);
 }
 
@@ -1103,32 +1004,35 @@ fn flac_read_into<B>(
         }
         return Status.NeedMore;
     }
-    guard src[..FLAC_MAGIC.len] == FLAC_MAGIC else { return Status.InvalidFormat; }
+    guard src.len >= FLAC_MAGIC_LEN && src[..FLAC_MAGIC_LEN] == FLAC_MAGIC else {
+        return Status.InvalidFormat;
+    }
 
-    var pos: i64 = FLAC_MAGIC.len;
+    var pos: i64 = FLAC_MAGIC_LEN;
     var saw_si = false;
     var reached_audio = false;
     var audio_start: i64 = 0;
     var state = FlacVorbisState { .. };
 
-    while pos + FLAC_BLK_HEADER_LEN <= src.len {
+    while pos >= 0 && pos <= src.len - FLAC_BLK_HEADER_LEN {
         let hdr0 = src[pos];
         let is_last = (hdr0 & FLAC_LAST_BLOCK_FLAG) != 0;
         let btype = hdr0 & FLAC_TYPE_MASK;
         let blen_u32, _ = read_u24be(src, pos + 1);
         let blen: i64 = blen_u32;
         let p_start = pos + FLAC_BLK_HEADER_LEN;
+        let rest = src[p_start..];
 
-        if btype == FLAC_BLK_INVALID {
+        if btype == FLAC_BLK_INVALID || blen < 0 {
             guard saw_si else { return Status.CorruptedData; }
             break;
         }
-        if blen > src.len - p_start {
+        if blen > rest.len {
             guard saw_si else { return Status.NeedMore; }
             break;
         }
 
-        let blk = src[p_start..p_start + blen];
+        let blk = rest[..blen];
         if btype == FLAC_BLK_STREAMINFO {
             guard flac_parse_streaminfo(blk, meta) else { return Status.CorruptedData; }
             saw_si = true;
@@ -1176,13 +1080,15 @@ fn flac_scan_layout(src: const u8[:], preserve_unknown: bool) -> FlacLayout, Sta
         }
         return FlacLayout { .. }, Status.NeedMore;
     }
-    guard src[..FLAC_MAGIC.len] == FLAC_MAGIC else { return FlacLayout { .. }, Status.InvalidFormat; }
+    guard src.len >= FLAC_MAGIC_LEN && src[..FLAC_MAGIC_LEN] == FLAC_MAGIC else {
+        return FlacLayout { .. }, Status.InvalidFormat;
+    }
     guard src.len >= FLAC_META_START else { return FlacLayout { .. }, Status.NeedMore; }
 
-    let si_hdr = src[FLAC_MAGIC.len];
+    let si_hdr = src[FLAC_MAGIC_LEN];
     let si_last = (si_hdr & FLAC_LAST_BLOCK_FLAG) != 0;
     let si_type = si_hdr & FLAC_TYPE_MASK;
-    let si_len, _ = read_u24be(src, FLAC_MAGIC.len + 1);
+    let si_len, _ = read_u24be(src, FLAC_MAGIC_LEN + 1);
     guard si_type == FLAC_BLK_STREAMINFO && si_len == FLAC_STREAMINFO_LEN else {
         return FlacLayout { .. }, Status.CorruptedData;
     }
@@ -1193,14 +1099,14 @@ fn flac_scan_layout(src: const u8[:], preserve_unknown: bool) -> FlacLayout, Sta
     var pos = FLAC_META_START;
     var preserved:   i64 = 0;
     var replaceable: i64 = 0;
-    while pos + FLAC_BLK_HEADER_LEN <= src.len {
+    while pos >= 0 && pos <= src.len - FLAC_BLK_HEADER_LEN {
         let hdr0 = src[pos];
         let is_last = (hdr0 & FLAC_LAST_BLOCK_FLAG) != 0;
         let btype = hdr0 & FLAC_TYPE_MASK;
         let blen_u32, _ = read_u24be(src, pos + 1);
         let blen: i64 = blen_u32;
         let p_start = pos + FLAC_BLK_HEADER_LEN;
-        guard btype != FLAC_BLK_INVALID else { return FlacLayout { .. }, Status.CorruptedData; }
+        guard btype != FLAC_BLK_INVALID && blen >= 0 else { return FlacLayout { .. }, Status.CorruptedData; }
         guard blen <= src.len - p_start else { return FlacLayout { .. }, Status.NeedMore; }
 
         let total_blk = FLAC_BLK_HEADER_LEN + blen;
@@ -1248,12 +1154,17 @@ fn flac_copy_preserved_blocks<B>(
     out:          B&,
     last_hdr_off: i64&,
 ) -> bool {
+    guard audio_start >= FLAC_META_START && audio_start <= src.len else { return false; }
+    let meta_src = src[..audio_start];
     var pos = FLAC_META_START;
-    while pos < audio_start {
-        let btype = src[pos] & FLAC_TYPE_MASK;
-        let blen_u32, _ = read_u24be(src, pos + 1);
+    while pos >= 0 && pos <= meta_src.len - FLAC_BLK_HEADER_LEN {
+        let btype = meta_src[pos] & FLAC_TYPE_MASK;
+        let blen_u32, _ = read_u24be(meta_src, pos + 1);
         let blen: i64 = blen_u32;
         let total_blk = FLAC_BLK_HEADER_LEN + blen;
+        let tail_len = 3 + blen;
+        let rest = meta_src[pos + 1..];
+        guard blen >= 0 && tail_len <= rest.len else { return false; }
         if btype != FLAC_BLK_VORBIS_COMMENT
             && btype != FLAC_BLK_PICTURE
             && btype != FLAC_BLK_PADDING
@@ -1261,11 +1172,11 @@ fn flac_copy_preserved_blocks<B>(
             guard out.cap - out.len >= total_blk else { return false; }
             last_hdr_off = out.len;
             out.push(btype);
-            out.append(src[pos + 1..pos + total_blk]);
+            out.append(rest[..tail_len]);
         }
         pos += total_blk;
     }
-    return true;
+    return pos == meta_src.len;
 }
 
 // Rebuilds a native FLAC file into `out` preserving `STREAMINFO` and audio frames bit-exact,
@@ -1285,6 +1196,10 @@ fn flac_rewrite_metadata<B>(
 ) -> Status {
     let layout, scan_st = flac_scan_layout(src, opts.preserve_unknown);
     guard scan_st.ok() else { return scan_st; }
+    let audio_start = layout.audio_start;
+    guard src.len >= FLAC_META_START && audio_start >= FLAC_META_START && audio_start <= src.len else {
+        return Status.CorruptedData;
+    }
 
     let saved = out.len;
     var committed = false;
@@ -1296,10 +1211,10 @@ fn flac_rewrite_metadata<B>(
     out.append(FLAC_MAGIC);
     var last_hdr_off = out.len;
     out.push(FLAC_BLK_STREAMINFO);
-    out.append(src[FLAC_MAGIC.len + 1..FLAC_META_START]);
+    out.append(src[FLAC_MAGIC_LEN + 1..FLAC_META_START]);
 
     if opts.preserve_unknown && layout.preserved_len > 0 {
-        guard flac_copy_preserved_blocks(src, layout.audio_start, out, last_hdr_off) else {
+        guard flac_copy_preserved_blocks(src, audio_start, out, last_hdr_off) else {
             return Status.BufferTooSmall;
         }
     }
@@ -1358,11 +1273,12 @@ fn flac_rewrite_metadata<B>(
         }
     }
 
+    guard last_hdr_off >= 0 && last_hdr_off < out.len else { return Status.BufferTooSmall; }
     out[last_hdr_off] = out[last_hdr_off] | FLAC_LAST_BLOCK_FLAG;
-    let audio_len = src.len - layout.audio_start;
-    guard out.cap - out.len >= audio_len else { return Status.BufferTooSmall; }
-    if audio_len > 0 {
-        out.append(src[layout.audio_start..]);
+    let audio_tail = src[audio_start..];
+    guard out.cap - out.len >= audio_tail.len else { return Status.BufferTooSmall; }
+    if audio_tail.len > 0 {
+        out.append(audio_tail);
     }
     committed = true;
     return Status.Ok;

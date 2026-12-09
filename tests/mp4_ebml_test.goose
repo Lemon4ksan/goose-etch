@@ -546,11 +546,14 @@ fn test_ebml_full_and_strip() {
     ebml_end(mkv, sk2);
     ebml_end(mkv, sh);
 
-    // Info: TimecodeScale=500_000 ns, Duration=5000.0 (IEEE f64 = 0x40B3880000000000) -> 2500 ms.
+    // Info: CRC-32 + TimecodeScale=500_000 ns + Duration=5000.0 -> 2500 ms + Title + WritingApp.
     let info_e = ebml_begin(mkv, 0x1549A966);
+    const dummy_crc: u8[6] = [0xBF, 0x84, 0x11, 0x22, 0x33, 0x44];
+    mkv.append(dummy_crc[..]);
     ebml_push_u64(mkv, 0x2AD7B1, 500_000);
     const dur_f64: u8[8] = [0x40, 0xB3, 0x88, 0x00, 0x00, 0x00, 0x00, 0x00];
     ebml_push_bytes(mkv, 0x4489, dur_f64[..]);
+    ebml_push_bytes(mkv, 0x7BA9, "Info Fallback");
     ebml_push_bytes(mkv, 0x5741, "etch-mux");
     ebml_end(mkv, info_e);
 
@@ -684,7 +687,9 @@ fn test_ebml_full_and_strip() {
     assert(meta.sample_rate_hz == 48000 && meta.duration_ms == 2500 && meta.width == 1920);
     let _, has_stripped_title = bag.get_text("TITLE");
     let _, has_stripped_art = bag.get_text("ARTIST");
-    assert(meta.title_len == 0 && meta.artist_len == 0 && !meta.has_picture && !has_stripped_title && !has_stripped_art);
+    let _, has_stripped_wrt = bag.get_text("WritingApp");
+    assert(meta.title_len == 0 && meta.artist_len == 0 && meta.encoder_len == 0);
+    assert(!meta.has_picture && !has_stripped_title && !has_stripped_art && !has_stripped_wrt);
 }
 
 fn ::main() {

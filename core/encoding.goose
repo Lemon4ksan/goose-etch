@@ -6,6 +6,7 @@
 namespace etch;
 
 import std;
+import core.types;
 
 const CP1251_ASCII_LIMIT:      u8  = 0x80;
 const CP1251_HIGH_MASK:        u8  = 0x7F;
@@ -170,23 +171,144 @@ checkfree fn trim_before_nul(s: const u8[:]) -> const u8[:] {
 checkfree fn trim_ascii_nul(s: const u8[:]) -> const u8[:] {
     let before_nul = trim_before_nul(s);
     var start: i64 = 0;
-    while start < before_nul.len {
-        let ch = before_nul[start];
+    for i in before_nul.len {
+        let ch = before_nul[i];
         if ch != ' ' && ch != '\t' && ch != '\r' && ch != '\n' {
             break;
         }
-        start += 1;
+        start = i + 1;
     }
     var end = before_nul.len;
-    while end > start {
-        let ch = before_nul[end - 1];
+    for i in before_nul.len {
+        let idx = before_nul.len - 1 - i;
+        guard idx >= start && idx < before_nul.len else { break; }
+        let ch = before_nul[idx];
         if ch != ' ' && ch != '\t' && ch != '\r' && ch != '\n' {
             break;
         }
-        end -= 1;
+        end = idx;
     }
     guard start >= 0 && start <= end && end <= before_nul.len else { return ""; }
     return before_nul[start..end];
+}
+
+// Returns true when `buf` starts with `prefix`.
+checkfree fn has_prefix(buf: const u8[:], prefix: const u8[:]) -> bool {
+    guard buf.len >= prefix.len else { return false; }
+    for i in prefix.len {
+        if buf[i] != prefix[i] {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Returns true when non-empty `buf` is strictly shorter than `sig` and matches its prefix.
+checkfree fn is_partial_prefix(buf: const u8[:], sig: const u8[:]) -> bool {
+    guard buf.len > 0 && buf.len < sig.len else { return false; }
+    for i in buf.len {
+        if buf[i] != sig[i] {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Parses ASCII unsigned decimal integer clamped to 0..65535 from `s` starting at `pos`.
+fn parse_u16_dec(s: const u8[:], pos: i64&) -> u16, bool {
+    let p: i64 = pos;
+    var i = if p < 0 { 0 } else { min(p, s.len) };
+    for k in i..s.len {
+        let b = s[k];
+        if b != ' ' && b != '\t' {
+            break;
+        }
+        i = k + 1;
+    }
+    var val: u32 = 0;
+    var saw = false;
+    for k in i..s.len {
+        let b = s[k];
+        if b < '0' || b > '9' {
+            break;
+        }
+        saw = true;
+        val = val * 10 + (b - '0');
+        if val > 65535 {
+            val = 65535;
+        }
+        i = k + 1;
+    }
+    pos = i;
+    guard saw else { return 0, false; }
+    return val as! u16, true;
+}
+
+// Parses `"num/total"` or `"num"` ASCII unsigned integer pairs clamped to `u16`.
+fn parse_u16_pair(s: const u8[:]) -> u16, u16, bool {
+    var pos: i64 = 0;
+    let first, ok1 = parse_u16_dec(s, pos);
+    guard ok1 else { return 0, 0, false; }
+    let start = if pos < 0 { 0 } else { min(pos, s.len) };
+    var sep_pos = start;
+    for k in start..s.len {
+        let b = s[k];
+        if b != ' ' && b != '\t' {
+            break;
+        }
+        sep_pos = k + 1;
+    }
+    var second: u16 = 0;
+    if sep_pos >= 0 && sep_pos < s.len && s[sep_pos] == '/' {
+        pos = sep_pos + 1;
+        let s2, ok2 = parse_u16_dec(s, pos);
+        if ok2 {
+            second = s2;
+        }
+    }
+    return first, second, true;
+}
+
+// Appends unsigned decimal representation of `v` into bounded buffer `out`.
+fn push_u16_dec<B>(out: B&, v: u16) -> bool {
+    if v == 0 {
+        guard out.cap - out.len >= 1 else { return false; }
+        out.push('0');
+        return true;
+    }
+    var tmp: u8[5] = [0; 5];
+    var len: i64   = 0;
+    var n:   u16   = v;
+    while n > 0 && len < 5 {
+        tmp[len] = ('0' + (n % 10)) as! u8;
+        n /= 10;
+        len += 1;
+    }
+    guard out.cap - out.len >= len else { return false; }
+    for i in len {
+        let idx = len - 1 - i;
+        guard idx >= 0 && idx < 5 else { return false; }
+        out.push(tmp[idx]);
+    }
+    return true;
+}
+
+// Formats `"num/total"` (or `"num"` if `total == 0`) into cleared bounded buffer `out`.
+fn format_u16_pair<B>(out: B&, num: u16, total: u16) -> bool {
+    out.clear();
+    guard push_u16_dec(out, num) else { return false; }
+    if total > 0 {
+        guard out.cap - out.len >= 1 else {
+            out.clear();
+            return false;
+        }
+        out.push('/');
+        guard push_u16_dec(out, total) else {
+            out.clear();
+            return false;
+        }
+    }
+    return true;
 }
 
 // Validates that `src` is strict RFC 3629 UTF-8.
@@ -462,11 +584,14 @@ fn write_u64le<B>(out: B&, val: u64) -> bool {
     return true;
 }
 
-inline fn read_u16_endian(buf: const u8[:], off: i64, endian: Utf16Endian) -> u16, bool {
+inline fn read_u16_endian_at(buf: const u8[:], off: i64, endian: Utf16Endian) -> u16 {
+    guard off >= 0 && buf.len >= 2 && off <= buf.len - 2 else { return 0; }
+    let b0: u16 = buf[off];
+    let b1: u16 = buf[off + 1];
     if endian == Utf16Endian.Little {
-        return read_u16le(buf, off);
+        return b0 | (b1 << 8);
     }
-    return read_u16be(buf, off);
+    return (b0 << 8) | b1;
 }
 
 inline fn write_u16_endian<B>(out: B&, val: u16, endian: Utf16Endian) -> bool {
@@ -510,18 +635,18 @@ fn utf16_to_utf8<B>(
         }
     }
 
-    while pos + 1 < raw.len {
-        let u0, ok0 = read_u16_endian(raw, pos, endian);
-        guard ok0 else { break; }
+    loop {
+        guard pos >= 0 && pos + 2 <= raw.len else { break; }
+        let u0 = read_u16_endian_at(raw, pos, endian);
         if u0 == 0 {
             break;
         }
         var cp: u32 = u0;
         pos += 2;
         if u0 >= 0xD800 && u0 <= 0xDBFF {
-            if pos + 1 < raw.len {
-                let u1, ok1 = read_u16_endian(raw, pos, endian);
-                if ok1 && u1 >= 0xDC00 && u1 <= 0xDFFF {
+            if pos + 2 <= raw.len {
+                let u1 = read_u16_endian_at(raw, pos, endian);
+                if u1 >= 0xDC00 && u1 <= 0xDFFF {
                     let hi: u32 = u0 - 0xD800;
                     let lo: u32 = u1 - 0xDC00;
                     cp = 0x10000 + ((hi << 10) | lo);
@@ -565,7 +690,8 @@ fn utf8_to_utf16<B>(
     }
 
     var pos: i64 = 0;
-    while pos < utf8.len {
+    loop {
+        guard pos >= 0 && pos < utf8.len else { break; }
         let b0 = utf8[pos];
         var cp: u32 = 0;
         if b0 < 0x80 {
@@ -809,27 +935,31 @@ fn b64_encode<B>(src: const u8[:], out: B&) -> bool {
     let enc_len = ((src.len + 2) / 3) * 4;
     guard enc_len <= out.cap - out.len else { return false; }
 
-    var i: i64 = 0;
-    while i + 3 <= src.len {
-        let a = src[i];
-        let b = src[i + 1];
-        let c = src[i + 2];
+    let full_groups = src.len / 3;
+    for g in full_groups {
+        let base = g * 3;
+        guard base >= 0 && base + 2 < src.len else { return false; }
+        let a = src[base];
+        let b = src[base + 1];
+        let c = src[base + 2];
         out.push(b64_symbol(a >> 2));
         out.push(b64_symbol(((a & 0x03) << 4) | (b >> 4)));
         out.push(b64_symbol(((b & 0x0F) << 2) | (c >> 6)));
         out.push(b64_symbol(c & 0x3F));
-        i += 3;
     }
-    let rem = src.len - i;
+    let rem_off = full_groups * 3;
+    let rem = src.len - rem_off;
     if rem == 1 {
-        let a = src[i];
+        guard rem_off >= 0 && rem_off < src.len else { return false; }
+        let a = src[rem_off];
         out.push(b64_symbol(a >> 2));
         out.push(b64_symbol((a & 0x03) << 4));
         out.push('=');
         out.push('=');
     } else if rem == 2 {
-        let a = src[i];
-        let b = src[i + 1];
+        guard rem_off >= 0 && rem_off + 1 < src.len else { return false; }
+        let a = src[rem_off];
+        let b = src[rem_off + 1];
         out.push(b64_symbol(a >> 2));
         out.push(b64_symbol(((a & 0x03) << 4) | (b >> 4)));
         out.push(b64_symbol((b & 0x0F) << 2));
@@ -875,14 +1005,19 @@ fn feed<B>(dec: B64Decoder&, chunk: const u8[:], out: B&) -> bool {
         if b64_is_ws(b) {
             continue;
         }
+        let q_idx = dec.q_len as i64;
+        guard q_idx >= 0 && q_idx < 4 else {
+            syntax_err = true;
+            return false;
+        }
         if b == '=' {
-            guard dec.q_len >= 2 && dec.q_len < 4 && dec.pad_count < 2 else {
+            guard q_idx >= 2 && dec.pad_count < 2 else {
                 syntax_err = true;
                 return false;
             }
             dec.saw_pad = true;
             dec.pad_count += 1;
-            dec.q[dec.q_len as i64] = 0;
+            dec.q[q_idx] = 0;
             dec.q_len += 1;
         } else {
             guard !dec.saw_pad else {
@@ -894,7 +1029,7 @@ fn feed<B>(dec: B64Decoder&, chunk: const u8[:], out: B&) -> bool {
                 syntax_err = true;
                 return false;
             }
-            dec.q[dec.q_len as i64] = v;
+            dec.q[q_idx] = v;
             dec.q_len += 1;
         }
 
@@ -1070,4 +1205,63 @@ checkfree inline fn crc32_ogg_finish(state: u32) -> u32 {
 // Computes the RFC 3533 direct MSB-first CRC-32 of `data` ("OggS" -> 0x5FB0A94F, "123456789" -> 0x89A1897F).
 checkfree fn crc32_ogg(data: const u8[:]) -> u32 {
     return crc32_ogg_finish(crc32_ogg_update(CRC32_OGG_INIT, data));
+}
+
+// Sniffs JPEG, PNG, WebP, GIF, or BMP magic bytes from image payload `data`.
+checkfree fn sniff_picture_mime(data: const u8[:]) -> PictureMime {
+    if data.len >= 3 && data[0] == 0xFF && data[1] == 0xD8 && data[2] == 0xFF {
+        return PictureMime.Jpeg;
+    }
+    if data.len >= 8
+        && data[0] == 0x89 && data[1] == 'P' && data[2] == 'N' && data[3] == 'G'
+        && data[4] == 0x0D && data[5] == 0x0A && data[6] == 0x1A && data[7] == 0x0A
+    {
+        return PictureMime.Png;
+    }
+    if data.len >= 12
+        && data[0] == 'R' && data[1] == 'I' && data[2] == 'F' && data[3] == 'F'
+        && data[8] == 'W' && data[9] == 'E' && data[10] == 'B' && data[11] == 'P'
+    {
+        return PictureMime.Webp;
+    }
+    if data.len >= 6
+        && data[0] == 'G' && data[1] == 'I' && data[2] == 'F'
+        && data[3] == '8' && (data[4] == '7' || data[4] == '9') && data[5] == 'a'
+    {
+        return PictureMime.Gif;
+    }
+    if data.len >= 2 && data[0] == 'B' && data[1] == 'M' {
+        return PictureMime.Bmp;
+    }
+    return PictureMime.Other;
+}
+
+// Resolves embedded picture MIME from an explicit header MIME string or magic-byte sniffing.
+fn resolve_picture_mime(mime_raw: const u8[:], img_bytes: const u8[:]) -> PictureMime {
+    if ascii_ieq(mime_raw, "image/jpeg")
+        || ascii_ieq(mime_raw, "image/jpg")
+        || ascii_ieq(mime_raw, "jpg")
+        || ascii_ieq(mime_raw, "jpeg")
+    {
+        return PictureMime.Jpeg;
+    }
+    if ascii_ieq(mime_raw, "image/png") || ascii_ieq(mime_raw, "png") {
+        return PictureMime.Png;
+    }
+    if ascii_ieq(mime_raw, "image/webp") || ascii_ieq(mime_raw, "webp") {
+        return PictureMime.Webp;
+    }
+    if ascii_ieq(mime_raw, "image/gif") || ascii_ieq(mime_raw, "gif") {
+        return PictureMime.Gif;
+    }
+    if ascii_ieq(mime_raw, "image/bmp")
+        || ascii_ieq(mime_raw, "image/x-ms-bmp")
+        || ascii_ieq(mime_raw, "bmp")
+    {
+        return PictureMime.Bmp;
+    }
+    if ascii_ieq(mime_raw, "image/svg+xml") || ascii_ieq(mime_raw, "svg") {
+        return PictureMime.Svg;
+    }
+    return sniff_picture_mime(img_bytes);
 }

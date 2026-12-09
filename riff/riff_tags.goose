@@ -85,7 +85,7 @@ fn riff_validate_container(src: const u8[:], form_type: const u8[:]) -> i64, Sta
         return 0, Status.InvalidFormat;
     }
     if src.len < 4 {
-        if src == "RIFF"[..src.len] {
+        if is_partial_prefix(src, "RIFF") {
             return 0, Status.NeedMore;
         }
         return 0, Status.InvalidFormat;
@@ -106,45 +106,21 @@ fn riff_wav_normalize_field(raw: const u8[:], out: u8[..1024]&) -> const u8[:] {
     }
     if is_valid_utf8(trimmed) {
         if cp1251_looks_like_mojibake(trimmed) {
-            let _ = cp1251_repair_mojibake(trimmed[..min(trimmed.len, 768)], out);
+            let take = min(trimmed.len, 768);
+            guard take >= 0 && take <= trimmed.len else { return ""; }
+            let _ = cp1251_repair_mojibake(trimmed[..take], out);
         } else {
             let n = utf8_trunc_len(trimmed, out.cap);
-            out.append(trimmed[..n]);
+            if n > 0 && n <= trimmed.len {
+                out.append(trimmed[..n]);
+            }
         }
     } else {
-        let _ = cp1251_decode_to_utf8(trimmed[..min(trimmed.len, 340)], out);
+        let take = min(trimmed.len, 340);
+        guard take >= 0 && take <= trimmed.len else { return ""; }
+        let _ = cp1251_decode_to_utf8(trimmed[..take], out);
     }
     return out[..];
-}
-
-fn riff_wav_parse_u16_pair(s: const u8[:]) -> u16, u16, bool {
-    var i: i64 = 0;
-    while i < s.len && (s[i] == ' ' || s[i] == '\t') {
-        i += 1;
-    }
-    var first: u32 = 0;
-    var saw1 = false;
-    while i < s.len && s[i] >= '0' && s[i] <= '9' {
-        saw1 = true;
-        first = min(first * 10 + (s[i] - '0'), 65535);
-        i += 1;
-    }
-    guard saw1 else { return 0, 0, false; }
-    while i < s.len && (s[i] == ' ' || s[i] == '\t') {
-        i += 1;
-    }
-    var second: u32 = 0;
-    if i < s.len && s[i] == '/' {
-        i += 1;
-        while i < s.len && (s[i] == ' ' || s[i] == '\t') {
-            i += 1;
-        }
-        while i < s.len && s[i] >= '0' && s[i] <= '9' {
-            second = min(second * 10 + (s[i] - '0'), 65535);
-            i += 1;
-        }
-    }
-    return first as! u16, second as! u16, true;
 }
 
 struct WavId3Precedence {
@@ -160,16 +136,21 @@ fn riff_wav_parse_list_info(
     bag:   TagBag&,
     meta:  TagMeta&,
 ) {
+    guard start >= 0 && start <= end && end <= src.len else { return; }
     var pos = start;
     var tmp: u8[..1024] = [];
-    while pos + RIFF_CHUNK_HEADER_LEN <= end {
+    loop {
+        guard pos >= 0 && end >= pos && end - pos >= RIFF_CHUNK_HEADER_LEN && pos <= src.len - RIFF_CHUNK_HEADER_LEN else {
+            break;
+        }
         let cid = src[pos..pos + 4];
         let csz_u32, _ = read_u32le(src, pos + 4);
         let csz: i64 = csz_u32;
         let p_start = pos + RIFF_CHUNK_HEADER_LEN;
-        guard csz >= 0 && csz <= end - p_start else { break; }
+        let p_end = p_start + csz;
+        guard csz >= 0 && p_start >= 0 && p_start <= p_end && p_end <= end else { break; }
 
-        let text = riff_wav_normalize_field(src[p_start..p_start + csz], tmp);
+        let text = riff_wav_normalize_field(src[p_start..p_end], tmp);
         if text.len > 0 {
             if cid == "INAM" {
                 if meta.title_len == 0 {
@@ -199,8 +180,8 @@ fn riff_wav_parse_list_info(
                 }
                 let _, has_k = bag.get_text("ICRD");
                 if !has_k { let _ = bag.set_text("ICRD", text); }
-            } else if cid == "ITRK" {
-                let num, total, ok = riff_wav_parse_u16_pair(text);
+            } else if cid == "ITRK" || cid == "IPRT" {
+                let num, total, ok = parse_u16_pair(text);
                 if ok && num > 0 && meta.track_num == 0 {
                     meta.track_num = num;
                     meta.found = true;
@@ -209,8 +190,10 @@ fn riff_wav_parse_list_info(
                     meta.track_total = total;
                     meta.found = true;
                 }
-                let _, has_k = bag.get_text("ITRK");
-                if !has_k { let _ = bag.set_text("ITRK", text); }
+                let _, has_k = bag.get_text(cid);
+                if !has_k {
+                    let _ = bag.set_text(cid, text);
+                }
             } else if cid == "IGNR" {
                 if meta.genre_len == 0 {
                     meta.set_genre(text);
@@ -257,21 +240,26 @@ fn riff_read_wav<B>(
     guard hdr_st.ok() else { return hdr_st; }
 
     let scan_end = min(src.len, riff_decl_end);
+    guard scan_end >= RIFF_HEADER_LEN && scan_end <= src.len else { return Status.CorruptedData; }
     var pos = RIFF_HEADER_LEN;
-    var eff_byte_rate: u64 = 0;
-    var data_bytes:    u64 = 0;
+    var eff_byte_rate: i64 = 0;
+    var data_bytes:    i64 = 0;
     var saw_list_info = false;
     var saw_trunc_meta = false;
     var parsed_any = false;
 
-    while pos + RIFF_CHUNK_HEADER_LEN <= scan_end {
+    loop {
+        guard pos >= RIFF_HEADER_LEN && scan_end >= pos && scan_end - pos >= RIFF_CHUNK_HEADER_LEN
+            && pos <= src.len - RIFF_CHUNK_HEADER_LEN else {
+            break;
+        }
         let cid = src[pos..pos + 4];
         let csz_u32, _ = read_u32le(src, pos + 4);
         let csz: i64 = csz_u32;
         let p_start = pos + RIFF_CHUNK_HEADER_LEN;
 
         if cid == "data" {
-            data_bytes = csz as u64;
+            data_bytes = csz;
             if csz > scan_end - p_start {
                 break;
             }
@@ -281,6 +269,7 @@ fn riff_read_wav<B>(
         }
 
         let p_end = p_start + csz;
+        guard p_start >= 0 && p_start <= p_end && p_end <= scan_end else { break; }
         if cid == "fmt " && csz >= 16 {
             let ch, _ = read_u16le(src, p_start + 2);
             let sr, _ = read_u32le(src, p_start + 4);
@@ -291,10 +280,10 @@ fn riff_read_wav<B>(
                 meta.channels = min(ch as i64, 255) as! u8;
                 meta.bit_depth = min(bps as i64, 255) as! u8;
                 if byte_rate > 0 {
-                    meta.bitrate_kbps = (((byte_rate as u64) * 8) / 1000) as! u32;
-                    eff_byte_rate = byte_rate as u64;
+                    meta.bitrate_kbps = (((byte_rate as i64) * 8) / 1000) as! u32;
+                    eff_byte_rate = byte_rate as i64;
                 } else if bps > 0 {
-                    let br_bytes = (sr as u64) * (ch as u64) * ((bps as u64) / 8);
+                    let br_bytes = (sr as i64) * (ch as i64) * ((bps as i64) / 8);
                     meta.bitrate_kbps = ((br_bytes * 8) / 1000) as! u32;
                     eff_byte_rate = br_bytes;
                 }
@@ -306,7 +295,9 @@ fn riff_read_wav<B>(
             if id3_st.ok() {
                 parsed_any = true;
             }
-        } else if cid == "LIST" && csz >= 4 && src[p_start..p_start + 4] == "INFO" {
+        } else if cid == "LIST" && csz >= 4 && p_end - p_start >= 4 && p_start <= scan_end - 4
+            && src[p_start..p_start + 4] == "INFO"
+        {
             saw_list_info = true;
             parsed_any = true;
         }
@@ -319,7 +310,7 @@ fn riff_read_wav<B>(
     }
 
     if data_bytes > 0 && eff_byte_rate > 0 {
-        meta.duration_ms = (data_bytes * 1000) / eff_byte_rate;
+        meta.duration_ms = ((data_bytes * 1000) / eff_byte_rate) as! u64;
         meta.found = true;
     }
 
@@ -332,14 +323,21 @@ fn riff_read_wav<B>(
             year_primary:   has_tdrc,
         };
         var lpos = RIFF_HEADER_LEN;
-        while lpos + RIFF_CHUNK_HEADER_LEN <= scan_end {
+        loop {
+            guard lpos >= RIFF_HEADER_LEN && scan_end >= lpos && scan_end - lpos >= RIFF_CHUNK_HEADER_LEN
+                && lpos <= src.len - RIFF_CHUNK_HEADER_LEN else {
+                break;
+            }
             let lcid = src[lpos..lpos + 4];
             let lcsz_u32, _ = read_u32le(src, lpos + 4);
             let lcsz: i64 = lcsz_u32;
             let lp_start = lpos + RIFF_CHUNK_HEADER_LEN;
-            guard lcsz >= 0 && lcsz <= scan_end - lp_start else { break; }
-            if lcid == "LIST" && lcsz >= 4 && src[lp_start..lp_start + 4] == "INFO" {
-                riff_wav_parse_list_info(src, lp_start + 4, lp_start + lcsz, prec, bag, meta);
+            let lp_end = lp_start + lcsz;
+            guard lcsz >= 0 && lp_start >= 0 && lp_start <= lp_end && lp_end <= scan_end else { break; }
+            if lcid == "LIST" && lcsz >= 4 && lp_end - lp_start >= 4 && lp_start <= scan_end - 4
+                && src[lp_start..lp_start + 4] == "INFO"
+            {
+                riff_wav_parse_list_info(src, lp_start + 4, lp_end, prec, bag, meta);
             }
             let lpad = lcsz & 1;
             if lcsz + lpad > scan_end - lp_start { break; }
@@ -355,35 +353,6 @@ fn riff_read_wav<B>(
         }
     }
     return Status.Ok;
-}
-
-fn riff_bag_first(
-    bag: const TagBag&,
-    k0:  const u8[:],
-    k1:  const u8[:] = "",
-    k2:  const u8[:] = "",
-    k3:  const u8[:] = "",
-    k4:  const u8[:] = "",
-) -> const u8[:] {
-    let v0, ok0 = bag.get_text(k0);
-    if ok0 && v0.len > 0 { return v0; }
-    if k1.len > 0 {
-        let v1, ok1 = bag.get_text(k1);
-        if ok1 && v1.len > 0 { return v1; }
-    }
-    if k2.len > 0 {
-        let v2, ok2 = bag.get_text(k2);
-        if ok2 && v2.len > 0 { return v2; }
-    }
-    if k3.len > 0 {
-        let v3, ok3 = bag.get_text(k3);
-        if ok3 && v3.len > 0 { return v3; }
-    }
-    if k4.len > 0 {
-        let v4, ok4 = bag.get_text(k4);
-        if ok4 && v4.len > 0 { return v4; }
-    }
-    return "";
 }
 
 fn riff_has_non_ascii(s: const u8[:]) -> bool {
@@ -408,33 +377,6 @@ fn riff_append_cstr_chunk<B>(cid: const u8[:], text: const u8[:], out: B&) -> bo
         out.push(0);
     }
     return true;
-}
-
-fn riff_push_u16_dec(v: u16, out: u8[..16]&) {
-    if v == 0 {
-        out.push('0');
-        return;
-    }
-    var tmp: u8[..8] = [];
-    var n:   u16     = v;
-    while n > 0 {
-        tmp.push(('0' + (n % 10)) as! u8);
-        n /= 10;
-    }
-    var j = tmp.len - 1;
-    while j >= 0 {
-        out.push(tmp[j]);
-        j -= 1;
-    }
-}
-
-fn riff_format_pair(num: u16, total: u16, out: u8[..16]&) {
-    out.clear();
-    riff_push_u16_dec(num, out);
-    if total > 0 {
-        out.push('/');
-        riff_push_u16_dec(total, out);
-    }
 }
 
 fn riff_wav_should_keep_chunk(
@@ -499,20 +441,20 @@ fn riff_wav_write_list_info<B>(
     encoder: const u8[:],
     out:     B&,
 ) -> bool {
-    let title = if meta.title_len > 0 { meta.title_slice() } else { riff_bag_first(bag, "INAM", "TIT2", "TT2", "TITLE") };
-    let artist = if meta.artist_len > 0 { meta.artist_slice() } else { riff_bag_first(bag, "IART", "TPE1", "TP1", "ARTIST") };
-    let album = if meta.album_len > 0 { meta.album_slice() } else { riff_bag_first(bag, "IPRD", "TALB", "TAL", "ALBUM") };
-    let year = if meta.year_len > 0 { meta.year_slice() } else { riff_bag_first(bag, "ICRD", "TDRC", "DATE", "TYER", "YEAR") };
-    let genre = if meta.genre_len > 0 { meta.genre_slice() } else { riff_bag_first(bag, "IGNR", "TCON", "TCO", "GENRE") };
-    let comment = if meta.comment_len > 0 { meta.comment_slice() } else { riff_bag_first(bag, "ICMT", "COMM", "COM", "COMMENT") };
-    let enc_val = if encoder.len > 0 { encoder } else if meta.encoder_len > 0 { meta.encoder_slice() } else { riff_bag_first(bag, "ISFT", "TENC", "TEN", "ENCODER") };
+    let title = if meta.title_len > 0 { meta.title_slice() } else { bag.first_nonempty("INAM", "TIT2", "TT2", "TITLE") };
+    let artist = if meta.artist_len > 0 { meta.artist_slice() } else { bag.first_nonempty("IART", "TPE1", "TP1", "ARTIST") };
+    let album = if meta.album_len > 0 { meta.album_slice() } else { bag.first_nonempty("IPRD", "TALB", "TAL", "ALBUM") };
+    let year = if meta.year_len > 0 { meta.year_slice() } else { bag.first_nonempty("ICRD", "TDRC", "DATE", "TYER", "YEAR") };
+    let genre = if meta.genre_len > 0 { meta.genre_slice() } else { bag.first_nonempty("IGNR", "TCON", "TCO", "GENRE") };
+    let comment = if meta.comment_len > 0 { meta.comment_slice() } else { bag.first_nonempty("ICMT", "COMM", "COM", "COMMENT") };
+    let enc_val = if encoder.len > 0 { encoder } else if meta.encoder_len > 0 { meta.encoder_slice() } else { bag.first_nonempty("ISFT", "TENC", "TEN", "ENCODER") };
 
     var trk_buf: u8[..16] = [];
     let track_str: const u8[:] = if meta.track_num > 0 || meta.track_total > 0 {
-        riff_format_pair(meta.track_num, meta.track_total, trk_buf);
+        let _ = format_u16_pair(trk_buf, meta.track_num, meta.track_total);
         trk_buf[..]
     } else {
-        riff_bag_first(bag, "ITRK", "TRCK", "TRK", "TRACKNUMBER")
+        bag.first_nonempty("IPRT", "ITRK", "TRCK", "TRK", "TRACKNUMBER")
     };
 
     if title.len == 0 && artist.len == 0 && album.len == 0 && year.len == 0
@@ -532,7 +474,7 @@ fn riff_wav_write_list_info<B>(
     guard riff_append_cstr_chunk("IART", artist, out) else { return false; }
     guard riff_append_cstr_chunk("IPRD", album, out) else { return false; }
     guard riff_append_cstr_chunk("ICRD", year, out) else { return false; }
-    guard riff_append_cstr_chunk("ITRK", track_str, out) else { return false; }
+    guard riff_append_cstr_chunk("IPRT", track_str, out) else { return false; }
     guard riff_append_cstr_chunk("IGNR", genre, out) else { return false; }
     guard riff_append_cstr_chunk("ICMT", comment, out) else { return false; }
     guard riff_append_cstr_chunk("ISFT", enc_val, out) else { return false; }
@@ -557,7 +499,7 @@ fn riff_wav_rebuild<B>(
 ) -> Status {
     let riff_decl_end, hdr_st = riff_validate_container(src, "WAVE");
     guard hdr_st.ok() else { return hdr_st; }
-    guard src.len >= riff_decl_end else { return Status.NeedMore; }
+    guard riff_decl_end >= RIFF_HEADER_LEN && src.len >= riff_decl_end else { return Status.NeedMore; }
 
     let start_len = out.len;
     var committed = false;
@@ -571,14 +513,20 @@ fn riff_wav_rebuild<B>(
     out.append("WAVE");
 
     var pos = RIFF_HEADER_LEN;
-    while pos < riff_decl_end {
-        guard riff_decl_end - pos >= RIFF_CHUNK_HEADER_LEN else { return Status.CorruptedData; }
+    loop {
+        guard pos >= RIFF_HEADER_LEN && pos < riff_decl_end else { break; }
+        guard riff_decl_end - pos >= RIFF_CHUNK_HEADER_LEN && pos <= src.len - RIFF_CHUNK_HEADER_LEN else {
+            return Status.CorruptedData;
+        }
         let cid = src[pos..pos + 4];
         let csz_u32, _ = read_u32le(src, pos + 4);
         let csz: i64 = csz_u32;
         let p_start = pos + RIFF_CHUNK_HEADER_LEN;
-        guard csz >= 0 && csz <= riff_decl_end - p_start else { return Status.CorruptedData; }
-        let payload = src[p_start..p_start + csz];
+        let p_end = p_start + csz;
+        guard csz >= 0 && p_start >= 0 && p_start <= p_end && p_end <= riff_decl_end else {
+            return Status.CorruptedData;
+        }
+        let payload = src[p_start..p_end];
 
         if riff_wav_should_keep_chunk(cid, payload, mode, opts) {
             guard riff_append_chunk(cid, payload, out) else { return Status.BufferTooSmall; }
@@ -682,15 +630,21 @@ fn riff_inspect_webp(src: const u8[:]) -> WebpChunkInfo, Status {
     guard hdr_st.ok() else { return info, hdr_st; }
 
     let scan_end = min(src.len, riff_decl_end);
+    guard scan_end >= RIFF_HEADER_LEN && scan_end <= src.len else { return info, Status.CorruptedData; }
     var pos = RIFF_HEADER_LEN;
     var saw_trunc = false;
 
-    while pos + RIFF_CHUNK_HEADER_LEN <= scan_end {
+    loop {
+        guard pos >= RIFF_HEADER_LEN && scan_end >= pos && scan_end - pos >= RIFF_CHUNK_HEADER_LEN
+            && pos <= src.len - RIFF_CHUNK_HEADER_LEN else {
+            break;
+        }
         let cid = src[pos..pos + 4];
         let csz_u32, _ = read_u32le(src, pos + 4);
         let csz: i64 = csz_u32;
         let p_start = pos + RIFF_CHUNK_HEADER_LEN;
-        if csz < 0 || csz > scan_end - p_start {
+        let p_end = p_start + csz;
+        if csz < 0 || p_start < 0 || p_end > scan_end {
             saw_trunc = true;
             break;
         }
@@ -704,7 +658,7 @@ fn riff_inspect_webp(src: const u8[:]) -> WebpChunkInfo, Status {
             if (flags & WEBP_VP8X_ICCP) != 0 { info.has_icc = true; }
             if (flags & WEBP_VP8X_EXIF) != 0 { info.has_exif = true; }
             if (flags & WEBP_VP8X_XMP) != 0 { info.has_xmp = true; }
-        } else if cid == "VP8 " && csz >= 10 {
+        } else if cid == "VP8 " && csz >= 10 && scan_end >= 10 && p_start <= scan_end - 10 {
             let is_keyframe = (src[p_start] & 0x01) == 0;
             if is_keyframe
                 && src[p_start + 3] == 0x9D
@@ -718,7 +672,7 @@ fn riff_inspect_webp(src: const u8[:]) -> WebpChunkInfo, Status {
                     info.height = rh & 0x3FFF;
                 }
             }
-        } else if cid == "VP8L" && csz >= 5 && src[p_start] == 0x2F {
+        } else if cid == "VP8L" && csz >= 5 && scan_end >= 5 && p_start <= scan_end - 5 && src[p_start] == 0x2F {
             if info.width == 0 && info.height == 0 {
                 let bits, _ = read_u32le(src, p_start + 1);
                 info.width = (bits & 0x3FFF) + 1;
@@ -774,11 +728,15 @@ fn webp_strip_chunks<B>(
 
     let info, insp_st = riff_inspect_webp(src);
     guard insp_st.ok() else { return insp_st; }
+    guard riff_decl_end >= RIFF_HEADER_LEN && riff_decl_end <= src.len else { return Status.CorruptedData; }
 
     var vp8x_off: i64 = -1;
     var scan_pos = RIFF_HEADER_LEN;
-    while scan_pos < riff_decl_end {
-        guard riff_decl_end - scan_pos >= RIFF_CHUNK_HEADER_LEN else { return Status.CorruptedData; }
+    loop {
+        guard scan_pos >= RIFF_HEADER_LEN && scan_pos < riff_decl_end else { break; }
+        guard riff_decl_end - scan_pos >= RIFF_CHUNK_HEADER_LEN && scan_pos <= src.len - RIFF_CHUNK_HEADER_LEN else {
+            return Status.CorruptedData;
+        }
         let cid = src[scan_pos..scan_pos + 4];
         let csz_u32, _ = read_u32le(src, scan_pos + 4);
         let csz: i64 = csz_u32;
@@ -804,6 +762,10 @@ fn webp_strip_chunks<B>(
     out.append("WEBP");
 
     if vp8x_off >= 0 {
+        guard vp8x_off >= RIFF_HEADER_LEN + RIFF_CHUNK_HEADER_LEN
+            && vp8x_off + WEBP_VP8X_BODY_LEN <= src.len else {
+            return Status.CorruptedData;
+        }
         var flags, _ = read_u32le(src, vp8x_off);
         if replacement_exif.len > 0 {
             flags |= WEBP_VP8X_EXIF;
@@ -822,7 +784,10 @@ fn webp_strip_chunks<B>(
         out.append("VP8X");
         let _ = write_u32le(out, WEBP_VP8X_BODY_LEN as! u32);
         let _ = write_u32le(out, flags);
-        out.append(src[vp8x_off + 4..vp8x_off + WEBP_VP8X_BODY_LEN]);
+        let tail_s = vp8x_off + 4;
+        let tail_e = vp8x_off + WEBP_VP8X_BODY_LEN;
+        guard tail_s >= 0 && tail_s <= tail_e && tail_e <= src.len else { return Status.CorruptedData; }
+        out.append(src[tail_s..tail_e]);
     } else if replacement_exif.len > 0 {
         guard info.width > 0 && info.height > 0 && info.width <= 0x1000000 && info.height <= 0x1000000 else {
             return Status.CorruptedData;
@@ -838,12 +803,20 @@ fn webp_strip_chunks<B>(
     }
 
     var pos = RIFF_HEADER_LEN;
-    while pos < riff_decl_end {
+    loop {
+        guard pos >= RIFF_HEADER_LEN && pos < riff_decl_end else { break; }
+        guard riff_decl_end - pos >= RIFF_CHUNK_HEADER_LEN && pos <= src.len - RIFF_CHUNK_HEADER_LEN else {
+            return Status.CorruptedData;
+        }
         let cid = src[pos..pos + 4];
         let csz_u32, _ = read_u32le(src, pos + 4);
         let csz: i64 = csz_u32;
         let p_start = pos + RIFF_CHUNK_HEADER_LEN;
-        let payload = src[p_start..p_start + csz];
+        let p_end = p_start + csz;
+        guard csz >= 0 && p_start >= 0 && p_start <= p_end && p_end <= riff_decl_end else {
+            return Status.CorruptedData;
+        }
+        let payload = src[p_start..p_end];
 
         let keep = if cid == "VP8X" || cid == "EXIF" {
             false

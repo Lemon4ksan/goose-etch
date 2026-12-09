@@ -167,6 +167,8 @@ fn test_wav_rewrite_strip_and_errors() {
     assert(etch::riff_read_wav(rewritten[..], rt_bag, rt_meta, rt_cov).ok());
     assert(rt_meta.title_slice() == "Комета" && rt_meta.artist_slice() == "Крем Сода");
     assert(rt_meta.track_num == 3 && rt_meta.track_total == 11);
+    let iprt_val, has_iprt = rt_bag.get_text("IPRT");
+    assert(has_iprt && iprt_val == "3/11");
     assert(rt_meta.encoder_slice() == "etch-wav");
     assert(rt_meta.has_picture && rt_cov[..] == png[..]);
 

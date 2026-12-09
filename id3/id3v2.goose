@@ -160,9 +160,11 @@ struct Id3UnsyncReader {
 }
 
 fn next_byte(r: Id3UnsyncReader&, src: const u8[:]) -> u8, bool {
-    while r.pos < src.len {
-        let b = src[r.pos];
-        r.pos += 1;
+    loop {
+        let idx = r.pos;
+        guard idx >= 0 && idx < src.len else { break; }
+        let b = src[idx];
+        r.pos = idx + 1;
         if r.unsync && r.prev_ff && b == 0 {
             r.prev_ff = false;
             continue;
@@ -181,57 +183,6 @@ struct Id3ParseState {
     frames_parsed:  i64  = 0,
 }
 
-checkfree fn id3v2_sniff_picture_mime(data: const u8[:]) -> PictureMime {
-    if data.len >= 3 && data[0] == 0xFF && data[1] == 0xD8 && data[2] == 0xFF {
-        return PictureMime.Jpeg;
-    }
-    if data.len >= 8
-        && data[0] == 0x89 && data[1] == 'P' && data[2] == 'N' && data[3] == 'G'
-        && data[4] == 0x0D && data[5] == 0x0A && data[6] == 0x1A && data[7] == 0x0A
-    {
-        return PictureMime.Png;
-    }
-    if data.len >= 12
-        && data[0] == 'R' && data[1] == 'I' && data[2] == 'F' && data[3] == 'F'
-        && data[8] == 'W' && data[9] == 'E' && data[10] == 'B' && data[11] == 'P'
-    {
-        return PictureMime.Webp;
-    }
-    if data.len >= 6 && data[0] == 'G' && data[1] == 'I' && data[2] == 'F' {
-        return PictureMime.Gif;
-    }
-    if data.len >= 2 && data[0] == 'B' && data[1] == 'M' {
-        return PictureMime.Bmp;
-    }
-    return PictureMime.Other;
-}
-
-fn id3v2_resolve_picture_mime(mime_raw: const u8[:], img_bytes: const u8[:]) -> PictureMime {
-    if ascii_ieq(mime_raw, "image/jpeg")
-        || ascii_ieq(mime_raw, "image/jpg")
-        || ascii_ieq(mime_raw, "jpg")
-        || ascii_ieq(mime_raw, "jpeg")
-    {
-        return PictureMime.Jpeg;
-    }
-    if ascii_ieq(mime_raw, "image/png") || ascii_ieq(mime_raw, "png") {
-        return PictureMime.Png;
-    }
-    if ascii_ieq(mime_raw, "image/webp") || ascii_ieq(mime_raw, "webp") {
-        return PictureMime.Webp;
-    }
-    if ascii_ieq(mime_raw, "image/gif") || ascii_ieq(mime_raw, "gif") {
-        return PictureMime.Gif;
-    }
-    if ascii_ieq(mime_raw, "image/bmp") || ascii_ieq(mime_raw, "image/x-ms-bmp") || ascii_ieq(mime_raw, "bmp") {
-        return PictureMime.Bmp;
-    }
-    if ascii_ieq(mime_raw, "image/svg+xml") || ascii_ieq(mime_raw, "svg") {
-        return PictureMime.Svg;
-    }
-    return id3v2_sniff_picture_mime(img_bytes);
-}
-
 fn id3v2_decode_text_bytes(enc: u8, body: const u8[:], out: u8[..1536]&) {
     out.clear();
     if enc == ID3V2_ENC_LATIN1 || enc == ID3V2_ENC_UTF8 {
@@ -241,13 +192,19 @@ fn id3v2_decode_text_bytes(enc: u8, body: const u8[:], out: u8[..1536]&) {
         }
         if is_valid_utf8(trimmed) {
             if cp1251_looks_like_mojibake(trimmed) {
-                let _ = cp1251_repair_mojibake(trimmed[..min(trimmed.len, 1024)], out);
+                let take = min(trimmed.len, 1024);
+                guard take >= 0 && take <= trimmed.len else { return; }
+                let _ = cp1251_repair_mojibake(trimmed[..take], out);
             } else {
                 let n = utf8_trunc_len(trimmed, out.cap);
-                out.append(trimmed[..n]);
+                if n > 0 && n <= trimmed.len {
+                    out.append(trimmed[..n]);
+                }
             }
         } else {
-            let _ = cp1251_decode_to_utf8(trimmed[..min(trimmed.len, 512)], out);
+            let take = min(trimmed.len, 512);
+            guard take >= 0 && take <= trimmed.len else { return; }
+            let _ = cp1251_decode_to_utf8(trimmed[..take], out);
         }
         return;
     }
@@ -270,7 +227,7 @@ fn id3v2_read_unsync_rest(
     work: u8[..1024]&,
 ) {
     work.clear();
-    while work.len < work.cap {
+    for _ in work.cap {
         let b, ok = r.next_byte(src);
         if !ok { break; }
         work.push(b);
@@ -333,7 +290,9 @@ fn id3v2_decode_comm_frame(payload: const u8[:], unsync: bool, out: u8[..1536]&)
     let nul_ok, empty_desc = id3v2_skip_nul_in_reader(r, payload, enc);
     guard nul_ok else { return false, false; }
     if !unsync {
-        id3v2_decode_text_bytes(enc, payload[r.pos..], out);
+        let rem_off = r.pos;
+        guard rem_off >= 0 && rem_off <= payload.len else { return false, empty_desc; }
+        id3v2_decode_text_bytes(enc, payload[rem_off..], out);
     } else {
         var work: u8[..1024] = [];
         id3v2_read_unsync_rest(r, payload, enc, work);
@@ -353,16 +312,22 @@ fn id3v2_normalize_tcon(buf: u8[..1536]&) {
     if buf.len >= 3 && buf[0] == '(' && buf[1] >= '0' && buf[1] <= '9' {
         var close: i64 = 1;
         var num:   i64 = 0;
-        while close < buf.len && buf[close] >= '0' && buf[close] <= '9' {
-            num = num * 10 + (buf[close] - '0');
+        for idx in 1..buf.len {
+            let b = buf[idx];
+            if b < '0' || b > '9' {
+                break;
+            }
+            num = num * 10 + (b - '0');
             if num > 1000 { break; }
-            close += 1;
+            close = idx + 1;
         }
         if close < buf.len && buf[close] == ')' {
             if close + 1 < buf.len {
                 let tail_len = buf.len - (close + 1);
                 for i in tail_len {
-                    buf[i] = buf[close + 1 + i];
+                    let src_idx = close + 1 + i;
+                    guard i >= 0 && i < buf.len && src_idx >= 0 && src_idx < buf.len else { return; }
+                    buf[i] = buf[src_idx];
                 }
                 buf.resize(tail_len);
                 return;
@@ -373,36 +338,6 @@ fn id3v2_normalize_tcon(buf: u8[..1536]&) {
             }
         }
     }
-}
-
-fn id3v2_parse_u16_pair(s: const u8[:]) -> u16, u16, bool {
-    var i: i64 = 0;
-    while i < s.len && (s[i] == ' ' || s[i] == '\t') {
-        i += 1;
-    }
-    var first: u32 = 0;
-    var saw1 = false;
-    while i < s.len && s[i] >= '0' && s[i] <= '9' {
-        saw1 = true;
-        first = min(first * 10 + (s[i] - '0'), 65535);
-        i += 1;
-    }
-    guard saw1 else { return 0, 0, false; }
-    while i < s.len && (s[i] == ' ' || s[i] == '\t') {
-        i += 1;
-    }
-    var second: u32 = 0;
-    if i < s.len && s[i] == '/' {
-        i += 1;
-        while i < s.len && (s[i] == ' ' || s[i] == '\t') {
-            i += 1;
-        }
-        while i < s.len && s[i] >= '0' && s[i] <= '9' {
-            second = min(second * 10 + (s[i] - '0'), 65535);
-            i += 1;
-        }
-    }
-    return first as! u16, second as! u16, true;
 }
 
 fn id3v2_read_apic_frame<B>(
@@ -484,7 +419,9 @@ fn id3v2_read_apic_frame<B>(
     }
 
     if !unsync {
-        cover_out.append(payload[r.pos..]);
+        let img_off = r.pos;
+        guard img_off >= 0 && img_off <= payload.len else { return; }
+        cover_out.append(payload[img_off..]);
     } else {
         loop {
             let b, ok_b = r.next_byte(payload);
@@ -493,7 +430,7 @@ fn id3v2_read_apic_frame<B>(
         }
     }
 
-    let pm = id3v2_resolve_picture_mime(mime_buf[..], cover_out[..]);
+    let pm = resolve_picture_mime(mime_buf[..], cover_out[..]);
     meta.picture_mime = pm;
     meta.has_picture = true;
     meta.found = true;
@@ -597,7 +534,7 @@ fn id3v2_apply_frame<B>(
         }
         meta.found = true;
     } else if frame_id == "TRCK" || frame_id == "TRK" {
-        let num, total, ok = id3v2_parse_u16_pair(text);
+        let num, total, ok = parse_u16_pair(text);
         if ok && num > 0 {
             meta.track_num = num;
             meta.found = true;
@@ -607,7 +544,7 @@ fn id3v2_apply_frame<B>(
             meta.found = true;
         }
     } else if frame_id == "TPOS" || frame_id == "TPA" {
-        let num, total, ok = id3v2_parse_u16_pair(text);
+        let num, total, ok = parse_u16_pair(text);
         if ok && num > 0 {
             meta.disc_num = num;
             meta.found = true;
@@ -626,7 +563,7 @@ fn id3v2_apply_frame<B>(
         meta.set_encoder(text);
         meta.found = true;
     } else if frame_id == "TBPM" || frame_id == "TBP" {
-        let bpm, _, ok = id3v2_parse_u16_pair(text);
+        let bpm, _, ok = parse_u16_pair(text);
         if ok && bpm > 0 {
             meta.bpm = bpm;
             meta.found = true;
@@ -662,10 +599,12 @@ fn id3v2_frame_boundary_ok(src: const u8[:], end_pos: i64, tag_end: i64) -> bool
 }
 
 fn id3v2_resolve_v24_frame_size(src: const u8[:], pos: i64, tag_end: i64) -> i64, bool {
-    let raw_u32, ok_raw = read_u32be(src, pos + 4);
+    let sz_off = pos + 4;
+    guard sz_off >= 0 && src.len >= 4 && sz_off <= src.len - 4 else { return 0, false; }
+    let raw_u32, ok_raw = read_u32be(src, sz_off);
     guard ok_raw else { return 0, false; }
     let raw_sz: i64 = raw_u32;
-    let sync_u32, sync_ok = synchsafe_decode_u32(src[pos + 4..pos + 8]);
+    let sync_u32, sync_ok = synchsafe_decode_u32(src[sz_off..sz_off + 4]);
     let payload_start = pos + ID3V2_FRAME_HEADER_LEN;
 
     if !sync_ok {
@@ -704,7 +643,7 @@ fn id3v2_read_into<B>(
         return Status.InvalidFormat;
     }
     if src.len < 3 {
-        if src == "ID3"[..src.len] {
+        if is_partial_prefix(src, "ID3") {
             return Status.NeedMore;
         }
         return Status.InvalidFormat;
@@ -742,6 +681,7 @@ fn id3v2_read_into<B>(
 
     let payload_i64: i64 = hdr.payload_size;
     let tag_end = min(src.len, ID3V2_HEADER_LEN + payload_i64);
+    guard tag_end >= ID3V2_HEADER_LEN && tag_end <= src.len else { return Status.CorruptedData; }
     var pos = ID3V2_HEADER_LEN;
 
     if (hdr.flags & ID3V2_FLAG_EXT_HDR) != 0 {
@@ -756,9 +696,10 @@ fn id3v2_read_into<B>(
             }
             pos += 4 + ext_sz;
         } else if hdr.major == ID3V2_VERSION_MAJOR_24 {
-            guard tag_end - pos >= 4 else {
+            guard pos >= ID3V2_HEADER_LEN && tag_end >= pos && tag_end - pos >= 4 else {
                 return if src.len < hdr.total_size { Status.NeedMore } else { Status.Ok };
             }
+            guard pos <= src.len - 4 else { return Status.Ok; }
             let ext_u32, ext_ok = synchsafe_decode_u32(src[pos..pos + 4]);
             let ext_sz: i64 = ext_u32;
             guard ext_ok && ext_sz >= 6 && ext_sz <= tag_end - pos else {
@@ -769,24 +710,26 @@ fn id3v2_read_into<B>(
     }
 
     var state = Id3ParseState { .. };
-    while pos < tag_end {
+    loop {
+        guard pos >= ID3V2_HEADER_LEN && pos < tag_end else { break; }
         if src[pos] == 0 {
             break;
         }
         if hdr.major == ID3V2_VERSION_MAJOR_22 {
-            guard tag_end - pos >= ID3V2_V22_HEADER_LEN else { break; }
+            guard tag_end - pos >= ID3V2_V22_HEADER_LEN && pos <= src.len - ID3V2_V22_HEADER_LEN else { break; }
             let fid = src[pos..pos + 3];
             guard id3v2_is_valid_v22_id(fid) else { break; }
             let fsize_u32, _ = read_u24be(src, pos + 3);
             let fsize: i64 = fsize_u32;
             let fstart = pos + ID3V2_V22_HEADER_LEN;
-            guard fsize >= 0 && fsize <= tag_end - fstart else { break; }
-            id3v2_apply_frame(fid, src[fstart..fstart + fsize], ver, tag_unsync_mode, bag, meta, cover_out, state);
-            pos = fstart + fsize;
+            let fend = fstart + fsize;
+            guard fsize >= 0 && fstart >= 0 && fend <= tag_end else { break; }
+            id3v2_apply_frame(fid, src[fstart..fend], ver, tag_unsync_mode, bag, meta, cover_out, state);
+            pos = fend;
             continue;
         }
 
-        guard tag_end - pos >= ID3V2_FRAME_HEADER_LEN else { break; }
+        guard tag_end - pos >= ID3V2_FRAME_HEADER_LEN && pos <= src.len - ID3V2_FRAME_HEADER_LEN else { break; }
         let fid = src[pos..pos + 4];
         guard id3v2_is_valid_frame_id(fid) else { break; }
         var fsize: i64 = 0;
@@ -829,7 +772,7 @@ fn id3v2_read_into<B>(
             }
         }
 
-        if !skip_frame && fstart < fend {
+        if !skip_frame && fstart >= ID3V2_HEADER_LEN && fstart < fend && fend <= tag_end {
             id3v2_apply_frame(fid, src[fstart..fend], ver, frame_unsync, bag, meta, cover_out, state);
         }
     }
@@ -972,62 +915,6 @@ fn id3v2_append_comm_frame<B>(text: const u8[:], out: B&) -> bool {
     return true;
 }
 
-fn id3v2_bag_first(
-    bag: const TagBag&,
-    k0:  const u8[:],
-    k1:  const u8[:] = "",
-    k2:  const u8[:] = "",
-    k3:  const u8[:] = "",
-    k4:  const u8[:] = "",
-) -> const u8[:] {
-    let v0, ok0 = bag.get_text(k0);
-    if ok0 && v0.len > 0 { return v0; }
-    if k1.len > 0 {
-        let v1, ok1 = bag.get_text(k1);
-        if ok1 && v1.len > 0 { return v1; }
-    }
-    if k2.len > 0 {
-        let v2, ok2 = bag.get_text(k2);
-        if ok2 && v2.len > 0 { return v2; }
-    }
-    if k3.len > 0 {
-        let v3, ok3 = bag.get_text(k3);
-        if ok3 && v3.len > 0 { return v3; }
-    }
-    if k4.len > 0 {
-        let v4, ok4 = bag.get_text(k4);
-        if ok4 && v4.len > 0 { return v4; }
-    }
-    return "";
-}
-
-fn id3v2_push_u16_dec(v: u16, out: u8[..16]&) {
-    if v == 0 {
-        out.push('0');
-        return;
-    }
-    var tmp: u8[..8] = [];
-    var n:   u16     = v;
-    while n > 0 {
-        tmp.push(('0' + (n % 10)) as! u8);
-        n /= 10;
-    }
-    var j = tmp.len - 1;
-    while j >= 0 {
-        out.push(tmp[j]);
-        j -= 1;
-    }
-}
-
-fn id3v2_format_pair(num: u16, total: u16, out: u8[..16]&) {
-    out.clear();
-    id3v2_push_u16_dec(num, out);
-    if total > 0 {
-        out.push('/');
-        id3v2_push_u16_dec(total, out);
-    }
-}
-
 fn id3v2_is_mapped_frame_id(k: const u8[:]) -> bool {
     return ascii_ieq(k, "TIT2")
         || ascii_ieq(k, "TPE1")
@@ -1081,15 +968,15 @@ fn id3v2_write_v24<B>(
 
     let payload_start = out.len;
 
-    let title = if meta.title_len > 0 { meta.title_slice() } else { id3v2_bag_first(bag, "TIT2", "TT2", "TITLE") };
-    let artist = if meta.artist_len > 0 { meta.artist_slice() } else { id3v2_bag_first(bag, "TPE1", "TP1", "ARTIST") };
-    let album_artist = if meta.album_artist_len > 0 { meta.album_artist_slice() } else { id3v2_bag_first(bag, "TPE2", "TP2", "ALBUMARTIST", "ALBUM ARTIST") };
-    let album = if meta.album_len > 0 { meta.album_slice() } else { id3v2_bag_first(bag, "TALB", "TAL", "ALBUM") };
-    let station = if meta.station_len > 0 { meta.station_slice() } else { id3v2_bag_first(bag, "TRSN", "STATION") };
-    let year = if meta.year_len > 0 { meta.year_slice() } else { id3v2_bag_first(bag, "TDRC", "DATE", "TYER", "TYE", "YEAR") };
-    let enc_val = if encoder.len > 0 { encoder } else if meta.encoder_len > 0 { meta.encoder_slice() } else { id3v2_bag_first(bag, "TENC", "TEN", "ENCODER") };
-    let genre = if meta.genre_len > 0 { meta.genre_slice() } else { id3v2_bag_first(bag, "TCON", "TCO", "GENRE") };
-    let comment = if meta.comment_len > 0 { meta.comment_slice() } else { id3v2_bag_first(bag, "COMM", "COM", "COMMENT", "DESCRIPTION") };
+    let title = if meta.title_len > 0 { meta.title_slice() } else { bag.first_nonempty("TIT2", "TT2", "TITLE") };
+    let artist = if meta.artist_len > 0 { meta.artist_slice() } else { bag.first_nonempty("TPE1", "TP1", "ARTIST") };
+    let album_artist = if meta.album_artist_len > 0 { meta.album_artist_slice() } else { bag.first_nonempty("TPE2", "TP2", "ALBUMARTIST", "ALBUM ARTIST") };
+    let album = if meta.album_len > 0 { meta.album_slice() } else { bag.first_nonempty("TALB", "TAL", "ALBUM") };
+    let station = if meta.station_len > 0 { meta.station_slice() } else { bag.first_nonempty("TRSN", "STATION") };
+    let year = if meta.year_len > 0 { meta.year_slice() } else { bag.first_nonempty("TDRC", "DATE", "TYER", "TYE", "YEAR") };
+    let enc_val = if encoder.len > 0 { encoder } else if meta.encoder_len > 0 { meta.encoder_slice() } else { bag.first_nonempty("TENC", "TEN", "ENCODER") };
+    let genre = if meta.genre_len > 0 { meta.genre_slice() } else { bag.first_nonempty("TCON", "TCO", "GENRE") };
+    let comment = if meta.comment_len > 0 { meta.comment_slice() } else { bag.first_nonempty("COMM", "COM", "COMMENT", "DESCRIPTION") };
 
     guard id3v2_append_text_frame(ID3V2_FRAME_TITLE, title, out) else { return Status.BufferTooSmall; }
     guard id3v2_append_text_frame(ID3V2_FRAME_ARTIST, artist, out) else { return Status.BufferTooSmall; }
@@ -1102,26 +989,26 @@ fn id3v2_write_v24<B>(
 
     var num_buf: u8[..16] = [];
     if meta.track_num > 0 || meta.track_total > 0 {
-        id3v2_format_pair(meta.track_num, meta.track_total, num_buf);
+        let _ = format_u16_pair(num_buf, meta.track_num, meta.track_total);
         guard id3v2_append_text_frame(ID3V2_FRAME_TRACK, num_buf[..], out) else { return Status.BufferTooSmall; }
     } else {
-        let trk = id3v2_bag_first(bag, "TRCK", "TRK", "TRACKNUMBER");
+        let trk = bag.first_nonempty("TRCK", "TRK", "TRACKNUMBER");
         guard id3v2_append_text_frame(ID3V2_FRAME_TRACK, trk, out) else { return Status.BufferTooSmall; }
     }
 
     if meta.disc_num > 0 || meta.disc_total > 0 {
-        id3v2_format_pair(meta.disc_num, meta.disc_total, num_buf);
+        let _ = format_u16_pair(num_buf, meta.disc_num, meta.disc_total);
         guard id3v2_append_text_frame(ID3V2_FRAME_DISC, num_buf[..], out) else { return Status.BufferTooSmall; }
     } else {
-        let dsc = id3v2_bag_first(bag, "TPOS", "TPA", "DISCNUMBER");
+        let dsc = bag.first_nonempty("TPOS", "TPA", "DISCNUMBER");
         guard id3v2_append_text_frame(ID3V2_FRAME_DISC, dsc, out) else { return Status.BufferTooSmall; }
     }
 
     if meta.bpm > 0 {
-        id3v2_format_pair(meta.bpm, 0, num_buf);
+        let _ = format_u16_pair(num_buf, meta.bpm, 0);
         guard id3v2_append_text_frame(ID3V2_FRAME_BPM, num_buf[..], out) else { return Status.BufferTooSmall; }
     } else {
-        let bpm_s = id3v2_bag_first(bag, "TBPM", "TBP", "BPM");
+        let bpm_s = bag.first_nonempty("TBPM", "TBP", "BPM");
         guard id3v2_append_text_frame(ID3V2_FRAME_BPM, bpm_s, out) else { return Status.BufferTooSmall; }
     }
 
@@ -1140,7 +1027,7 @@ fn id3v2_write_v24<B>(
     if cover_bytes.len > 0 && cover_mime != PictureMime.None {
         var mime = mime_str(cover_mime);
         if mime.len == 0 {
-            mime = mime_str(id3v2_sniff_picture_mime(cover_bytes));
+            mime = mime_str(sniff_picture_mime(cover_bytes));
         }
         guard id3v2_append_apic_frame(mime, PIC_FRONT_COVER, "", cover_bytes, out) else { return Status.BufferTooSmall; }
     }
@@ -1155,6 +1042,9 @@ fn id3v2_write_v24<B>(
     let payload_len = out.len - payload_start;
     let enc_size, sz_ok = id3v2_len_to_synchsafe(payload_len);
     guard sz_ok else { return Status.UnsupportedFormat; }
+    guard start_len >= 0 && out.len >= ID3V2_HEADER_LEN && start_len <= out.len - ID3V2_HEADER_LEN else {
+        return Status.BufferTooSmall;
+    }
     out[start_len + 6] = enc_size[0];
     out[start_len + 7] = enc_size[1];
     out[start_len + 8] = enc_size[2];

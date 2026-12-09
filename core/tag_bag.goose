@@ -65,7 +65,7 @@ fn key_at(bag: const TagBag&, idx: i64) -> const u8[:] {
     let f = bag.fields[idx];
     let start: i64 = f.key_off;
     let end:   i64 = start + f.key_len;
-    guard start >= 0 && end <= bag.arena.len else { return ""; }
+    guard start >= 0 && start <= end && end <= bag.arena.len else { return ""; }
     return bag.arena[start..end];
 }
 
@@ -75,7 +75,7 @@ fn val_at(bag: const TagBag&, idx: i64) -> const u8[:] {
     let f = bag.fields[idx];
     let start: i64 = f.val_off;
     let end:   i64 = start + f.val_len;
-    guard start >= 0 && end <= bag.arena.len else { return ""; }
+    guard start >= 0 && start <= end && end <= bag.arena.len else { return ""; }
     return bag.arena[start..end];
 }
 
@@ -102,6 +102,7 @@ fn get_text(bag: const TagBag&, key: const u8[:]) -> const u8[:], bool {
 }
 
 fn bag_replace_val(bag: TagBag&, idx: i64, val: const u8[:]) -> bool {
+    guard idx >= 0 && idx < bag.fields.len else { return false; }
     let f = bag.fields[idx];
     let old_len: i64 = f.val_len;
     let new_len: i64 = val.len;
@@ -111,24 +112,40 @@ fn bag_replace_val(bag: TagBag&, idx: i64, val: const u8[:]) -> bool {
     let val_start:     i64 = f.val_off;
     let old_end:       i64 = val_start + old_len;
     let old_arena_len: i64 = bag.arena.len;
-    let tail_len:      i64 = old_arena_len - old_end;
+    guard val_start >= 0 && val_start <= old_end && old_end <= old_arena_len else { return false; }
+    let tail_len: i64 = old_arena_len - old_end;
 
     if delta > 0 {
-        bag.arena.resize(old_arena_len + delta, 0);
-        var j: i64 = tail_len - 1;
-        while j >= 0 {
-            bag.arena[old_end + delta + j] = bag.arena[old_end + j];
-            j -= 1;
+        let new_arena_len = old_arena_len + delta;
+        guard new_arena_len <= bag.arena.cap else { return false; }
+        bag.arena.resize(new_arena_len, 0);
+        for step in tail_len {
+            let j = tail_len - 1 - step;
+            let src_i = old_end + j;
+            let dst_i = old_end + delta + j;
+            guard src_i >= 0 && src_i < bag.arena.len && dst_i >= 0 && dst_i < bag.arena.len else {
+                return false;
+            }
+            bag.arena[dst_i] = bag.arena[src_i];
         }
     } else if delta < 0 {
         for j in tail_len {
-            bag.arena[old_end + delta + j] = bag.arena[old_end + j];
+            let src_i = old_end + j;
+            let dst_i = old_end + delta + j;
+            guard src_i >= 0 && src_i < bag.arena.len && dst_i >= 0 && dst_i < bag.arena.len else {
+                return false;
+            }
+            bag.arena[dst_i] = bag.arena[src_i];
         }
-        bag.arena.resize(old_arena_len + delta);
+        let new_arena_len = old_arena_len + delta;
+        guard new_arena_len >= 0 && new_arena_len <= bag.arena.len else { return false; }
+        bag.arena.resize(new_arena_len);
     }
 
     if new_len > 0 {
-        bag.arena[val_start..val_start + new_len].copy_from(val);
+        let val_end = val_start + new_len;
+        guard val_start >= 0 && val_start <= val_end && val_end <= bag.arena.len else { return false; }
+        bag.arena[val_start..val_end].copy_from(val);
     }
     bag.fields[idx].val_len = new_len as! u16;
     if delta != 0 {
@@ -179,7 +196,7 @@ fn set_text(bag: TagBag&, key: const u8[:], val: const u8[:]) -> bool {
 // Removes `key` (case-insensitively) from `bag`, compacting remaining fields in place.
 fn remove_key(bag: TagBag&, key: const u8[:]) -> bool {
     let idx, found = bag_find_key(bag, key);
-    guard found else { return false; }
+    guard found && idx >= 0 && idx < bag.fields.len else { return false; }
 
     let f = bag.fields[idx];
     let span_start: i64 = f.key_off;
@@ -187,10 +204,16 @@ fn remove_key(bag: TagBag&, key: const u8[:]) -> bool {
     let vlen:       i64 = f.val_len;
     let span_len:   i64 = klen + vlen;
     let span_end:   i64 = span_start + span_len;
-    let tail_len:   i64 = bag.arena.len - span_end;
+    guard span_start >= 0 && span_start <= span_end && span_end <= bag.arena.len else { return false; }
+    let tail_len: i64 = bag.arena.len - span_end;
 
     for j in tail_len {
-        bag.arena[span_start + j] = bag.arena[span_end + j];
+        let src_i = span_end + j;
+        let dst_i = span_start + j;
+        guard src_i >= 0 && src_i < bag.arena.len && dst_i >= 0 && dst_i < bag.arena.len else {
+            return false;
+        }
+        bag.arena[dst_i] = bag.arena[src_i];
     }
     bag.arena.resize(bag.arena.len - span_len);
 
@@ -220,60 +243,53 @@ fn set_picture(bag: TagBag&, pic: PicMeta) -> bool {
     return true;
 }
 
-fn bag_parse_u16(s: const u8[:], pos: i64&) -> u16, bool {
-    var i = pos;
-    while i < s.len && (s[i] == ' ' || s[i] == '\t') {
-        i += 1;
+// Returns true when `bag` contains a non-empty value for any of keys `k0..k4` (case-insensitive).
+fn has_any(
+    bag: const TagBag&,
+    k0:  const u8[:],
+    k1:  const u8[:] = "",
+    k2:  const u8[:] = "",
+    k3:  const u8[:] = "",
+    k4:  const u8[:] = "",
+) -> bool {
+    let keys: const u8[:][5] = [k0, k1, k2, k3, k4];
+    for &k in keys {
+        if k.len == 0 { continue; }
+        let _, ok = bag.get_text(k);
+        if ok { return true; }
     }
-    var val: u32 = 0;
-    var saw = false;
-    while i < s.len && s[i] >= '0' && s[i] <= '9' {
-        saw = true;
-        val = val * 10 + (s[i] - '0');
-        if val > 65535 {
-            val = 65535;
-        }
-        i += 1;
-    }
-    pos = i;
-    guard saw else { return 0, false; }
-    return val as! u16, true;
+    return false;
 }
 
-fn bag_parse_u16_pair(s: const u8[:]) -> u16, u16, bool {
-    var pos: i64 = 0;
-    let first, ok1 = bag_parse_u16(s, pos);
-    guard ok1 else { return 0, 0, false; }
-    while pos < s.len && (s[pos] == ' ' || s[pos] == '\t') {
-        pos += 1;
-    }
-    var second: u16 = 0;
-    if pos < s.len && s[pos] == '/' {
-        pos += 1;
-        let s2, ok2 = bag_parse_u16(s, pos);
-        if ok2 {
-            second = s2;
+// Returns the first non-empty trimmed value in `bag` matching keys `k0..k4` in order.
+fn first_nonempty(
+    bag: const TagBag&,
+    k0:  const u8[:],
+    k1:  const u8[:] = "",
+    k2:  const u8[:] = "",
+    k3:  const u8[:] = "",
+    k4:  const u8[:] = "",
+) -> const u8[:] {
+    let keys: const u8[:][5] = [k0, k1, k2, k3, k4];
+    for &k in keys {
+        if k.len == 0 { continue; }
+        let v, ok = bag.get_text(k);
+        if ok {
+            let t = trim_before_nul(v);
+            if t.len > 0 { return t; }
         }
     }
-    return first, second, true;
+    return "";
 }
 
-fn bag_push_u16_dec(v: u16, out: u8[..16]&) {
-    if v == 0 {
-        out.push('0');
-        return;
+// Returns true when `bag` holds a front cover picture descriptor.
+fn has_front_pic(bag: const TagBag&) -> bool {
+    for i in bag.pics.len {
+        if bag.pics[i].pic_type == PIC_FRONT_COVER {
+            return true;
+        }
     }
-    var tmp: u8[..8] = [];
-    var n:   u16     = v;
-    while n > 0 {
-        tmp.push(('0' + (n % 10)) as! u8);
-        n /= 10;
-    }
-    var j = tmp.len - 1;
-    while j >= 0 {
-        out.push(tmp[j]);
-        j -= 1;
-    }
+    return false;
 }
 
 fn bag_key_is_any(k: const u8[:], a: const u8[:], b: const u8[:], c: const u8[:] = "", d: const u8[:] = "", e: const u8[:] = "", f: const u8[:] = "") -> bool {
@@ -354,8 +370,8 @@ fn to_meta(bag: const TagBag&) -> TagMeta {
                 m.set_station(v);
                 m.found = true;
             }
-        } else if bag_key_is_any(k, "TRCK", "TRK", "TRACKNUMBER", "ITRK", "trkn") {
-            let num, total, ok = bag_parse_u16_pair(v);
+        } else if bag_key_is_any(k, "TRCK", "TRK", "TRACKNUMBER", "ITRK", "IPRT", "trkn") {
+            let num, total, ok = parse_u16_pair(v);
             if ok && num > 0 && m.track_num == 0 {
                 m.track_num = num;
                 m.found = true;
@@ -365,13 +381,13 @@ fn to_meta(bag: const TagBag&) -> TagMeta {
                 m.found = true;
             }
         } else if bag_key_is_any(k, "TRACKTOTAL", "TOTALTRACKS") {
-            let total, _, ok = bag_parse_u16_pair(v);
+            let total, _, ok = parse_u16_pair(v);
             if ok && total > 0 && m.track_total == 0 {
                 m.track_total = total;
                 m.found = true;
             }
         } else if bag_key_is_any(k, "TPOS", "TPA", "DISCNUMBER", "disk") {
-            let num, total, ok = bag_parse_u16_pair(v);
+            let num, total, ok = parse_u16_pair(v);
             if ok && num > 0 && m.disc_num == 0 {
                 m.disc_num = num;
                 m.found = true;
@@ -381,13 +397,13 @@ fn to_meta(bag: const TagBag&) -> TagMeta {
                 m.found = true;
             }
         } else if bag_key_is_any(k, "DISCTOTAL", "TOTALDISCS") {
-            let total, _, ok = bag_parse_u16_pair(v);
+            let total, _, ok = parse_u16_pair(v);
             if ok && total > 0 && m.disc_total == 0 {
                 m.disc_total = total;
                 m.found = true;
             }
         } else if bag_key_is_any(k, "TBPM", "TBP", "BPM", "tmpo") {
-            let bpm, _, ok = bag_parse_u16_pair(v);
+            let bpm, _, ok = parse_u16_pair(v);
             if ok && bpm > 0 && m.bpm == 0 {
                 m.bpm = bpm;
                 m.found = true;
@@ -413,15 +429,6 @@ fn to_meta(bag: const TagBag&) -> TagMeta {
         }
     }
     return m;
-}
-
-fn bag_format_pair(num: u16, total: u16, out: u8[..16]&) {
-    out.clear();
-    bag_push_u16_dec(num, out);
-    if total > 0 {
-        out.push('/');
-        bag_push_u16_dec(total, out);
-    }
 }
 
 fn bag_set_if_nonempty(bag: TagBag&, key: const u8[:], val: const u8[:]) -> bool {
@@ -450,15 +457,15 @@ fn from_meta(bag: TagBag&, meta: const TagMeta&) -> bool {
 
     var num_buf: u8[..16] = [];
     if meta.track_num > 0 || meta.track_total > 0 {
-        bag_format_pair(meta.track_num, meta.track_total, num_buf);
+        let _ = format_u16_pair(num_buf, meta.track_num, meta.track_total);
         guard bag.set_text("TRACKNUMBER", num_buf[..]) else { return false; }
     }
     if meta.disc_num > 0 || meta.disc_total > 0 {
-        bag_format_pair(meta.disc_num, meta.disc_total, num_buf);
+        let _ = format_u16_pair(num_buf, meta.disc_num, meta.disc_total);
         guard bag.set_text("DISCNUMBER", num_buf[..]) else { return false; }
     }
     if meta.bpm > 0 {
-        bag_format_pair(meta.bpm, 0, num_buf);
+        let _ = format_u16_pair(num_buf, meta.bpm, 0);
         guard bag.set_text("BPM", num_buf[..]) else { return false; }
     }
     if meta.has_picture {

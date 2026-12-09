@@ -71,3 +71,21 @@ license-fix:
 
 lint:
     ruff check tools/
+
+sloc target=".":
+    goose-lit sloc "{{ target }}" --smells --bce
+
+sloc-ratchet:
+    goose-lit sloc . --baseline .lit/sloc-baseline --bce --check-packing --check-smells --sloc-delta 0
+
+sloc-save:
+    goose-lit sloc . --bce --check-packing --save-baseline .lit/sloc-baseline
+
+bench *args:
+    goose-lit profile benches/etch_bench.goose {{ args }}
+
+fuzz mode="debug" max_iters="2048" *args:
+    python tools/fuzz_etch.py --mode "{{ mode }}" --max-iters "{{ max_iters }}" {{ args }}
+
+oracle *args:
+    python tools/diff_oracle.py {{ args }}

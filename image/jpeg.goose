@@ -29,10 +29,12 @@ const JPEG_M_APP14:       u8 = 0xEE;
 const JPEG_M_APP15:       u8 = 0xEF;
 const JPEG_M_COM:         u8 = 0xFE;
 
-const JPEG_EXIF_PREFIX: const u8[:] = "Exif\0\0";
-const JPEG_XMP_PREFIX:  const u8[:] = "http://ns.adobe.com/xap/1.0/\0";
-const JPEG_ICC_PREFIX:  const u8[:] = "ICC_PROFILE\0";
-const JPEG_IPTC_PREFIX: const u8[:] = "Photoshop 3.0\0";
+const JPEG_EXIF_PREFIX:     const u8[:] = "Exif\0\0";
+const JPEG_EXIF_PREFIX_LEN: i64         = 6;
+const JPEG_XMP_PREFIX:      const u8[:] = "http://ns.adobe.com/xap/1.0/\0";
+const JPEG_XMP_PREFIX_LEN:  i64         = 29;
+const JPEG_ICC_PREFIX:      const u8[:] = "ICC_PROFILE\0";
+const JPEG_IPTC_PREFIX:     const u8[:] = "Photoshop 3.0\0";
 
 struct JpegSeg {
     marker:      u8   = 0,
@@ -64,18 +66,28 @@ checkfree inline fn jpeg_is_standalone(m: u8) -> bool {
         || (m >= JPEG_M_RST0 && m <= JPEG_M_RST7);
 }
 
+checkfree fn jpeg_slice(src: const u8[:], start: i64, end: i64) -> const u8[:] {
+    guard start >= 0 && start <= end && end <= src.len else { return ""; }
+    return src[start..end];
+}
+
 fn jpeg_next_seg(src: const u8[:], pos: i64&) -> JpegSeg, Status {
-    guard pos < src.len else { return JpegSeg { .. }, Status.NeedMore; }
-    guard src[pos] == JPEG_MARKER_PREFIX else { return JpegSeg { .. }, Status.CorruptedData; }
-
-    while pos < src.len && src[pos] == JPEG_MARKER_PREFIX {
-        pos += 1;
+    let p = pos;
+    guard p >= 0 && p < src.len else { return JpegSeg { .. }, Status.NeedMore; }
+    let rem = src[p..];
+    guard rem.len > 0 && rem[0] == JPEG_MARKER_PREFIX else {
+        return JpegSeg { .. }, Status.CorruptedData;
     }
-    guard pos < src.len else { return JpegSeg { .. }, Status.NeedMore; }
 
-    let m_pos = pos - 1;
-    let marker = src[pos];
-    pos += 1;
+    var marker: u8  = JPEG_MARKER_PREFIX;
+    var m_rel:  i64 = -1;
+    for &b, idx in rem {
+        if b != JPEG_MARKER_PREFIX { marker = b; m_rel = idx; break; }
+    }
+    if m_rel < 0 { pos = src.len; return JpegSeg { .. }, Status.NeedMore; }
+
+    let m_pos = p + m_rel - 1;
+    pos = p + m_rel + 1;
     guard marker != 0 else { return JpegSeg { .. }, Status.CorruptedData; }
 
     if jpeg_is_standalone(marker) {
@@ -125,13 +137,13 @@ fn jpeg_apply_segment(marker: u8, payload: const u8[:], bag: TagBag&, meta: TagM
     }
 
     if marker == JPEG_M_APP1 {
-        if jpeg_has_prefix(payload, JPEG_EXIF_PREFIX) {
-            return exif_read_into(payload[JPEG_EXIF_PREFIX.len..], bag, meta);
+        if payload.len >= JPEG_EXIF_PREFIX_LEN && jpeg_has_prefix(payload, JPEG_EXIF_PREFIX) {
+            return exif_read_into(payload[JPEG_EXIF_PREFIX_LEN..], bag, meta);
         }
-        if jpeg_has_prefix(payload, JPEG_XMP_PREFIX) {
+        if payload.len >= JPEG_XMP_PREFIX_LEN && jpeg_has_prefix(payload, JPEG_XMP_PREFIX) {
             meta.has_xmp = true;
             meta.found = true;
-            exif_extract_xmp_summary(payload[JPEG_XMP_PREFIX.len..], bag, meta);
+            exif_extract_xmp_summary(payload[JPEG_XMP_PREFIX_LEN..], bag, meta);
         }
         return Status.Ok;
     }
@@ -156,7 +168,7 @@ fn jpeg_apply_segment(marker: u8, payload: const u8[:], bag: TagBag&, meta: TagM
         let trimmed = trim_ascii_nul(payload);
         if trimmed.len > 0 {
             var buf: u8[..256] = [];
-            let capped = trimmed[..min(trimmed.len, 256)];
+            let capped = if trimmed.len > 256 { trimmed[..256] } else { trimmed };
             if cp1251_normalize_text(capped, buf) && buf.len > 0 {
                 let _ = bag.set_text("COMMENT", buf[..]);
                 if meta.comment_len == 0 {
@@ -195,7 +207,7 @@ fn jpeg_read_into(src: const u8[:], bag: TagBag&, meta: TagMeta&) -> Status {
         if seg.standalone {
             continue;
         }
-        let payload = src[seg.payload_off..seg.payload_off + seg.payload_len];
+        let payload = jpeg_slice(src, seg.payload_off, seg.payload_off + seg.payload_len);
         let ast = jpeg_apply_segment(seg.marker, payload, bag, meta);
         guard ast.ok() else { return ast; }
     }
@@ -238,14 +250,16 @@ fn jpeg_write_app1<B>(payload: const u8[:], opts: WriteOpts, out: B&) -> Status 
             return jpeg_write_seg(JPEG_M_APP1, payload, out);
         }
         let seg_out = out.len;
-        let hdr_need = 4 + JPEG_EXIF_PREFIX.len;
-        guard out.cap - out.len >= hdr_need else { return Status.BufferTooSmall; }
+        let hdr_need = 4 + JPEG_EXIF_PREFIX_LEN;
+        guard out.cap - out.len >= hdr_need && payload.len >= JPEG_EXIF_PREFIX_LEN else {
+            return Status.BufferTooSmall;
+        }
         out.push(JPEG_MARKER_PREFIX);
         out.push(JPEG_M_APP1);
         let _ = write_u16be(out, 0);
         out.append(JPEG_EXIF_PREFIX);
 
-        let est = exif_strip_tiff(payload[JPEG_EXIF_PREFIX.len..], opts, out);
+        let est = exif_strip_tiff(payload[JPEG_EXIF_PREFIX_LEN..], opts, out);
         guard est.ok() else { return est; }
 
         let tiff_len = out.len - (seg_out + hdr_need);
@@ -294,16 +308,9 @@ fn jpeg_strip_privacy<B>(src: const u8[:], opts: WriteOpts, out: B&) -> Status {
         let seg, st = jpeg_next_seg(src, pos);
         guard st.ok() else { return st; }
         if seg.marker == JPEG_M_SOS {
-            let tail_len = src.len - seg.marker_pos;
-            guard out.cap - out.len >= tail_len else { return Status.BufferTooSmall; }
-            out.append(src[seg.marker_pos..]);
-            committed = true;
-            return Status.Ok;
-        }
-        if seg.marker == JPEG_M_EOI {
-            guard out.cap - out.len >= 2 else { return Status.BufferTooSmall; }
-            out.push(JPEG_MARKER_PREFIX);
-            out.push(JPEG_M_EOI);
+            let tail = jpeg_slice(src, seg.marker_pos, src.len);
+            guard out.cap - out.len >= tail.len else { return Status.BufferTooSmall; }
+            out.append(tail);
             committed = true;
             return Status.Ok;
         }
@@ -311,9 +318,13 @@ fn jpeg_strip_privacy<B>(src: const u8[:], opts: WriteOpts, out: B&) -> Status {
             guard out.cap - out.len >= 2 else { return Status.BufferTooSmall; }
             out.push(JPEG_MARKER_PREFIX);
             out.push(seg.marker);
+            if seg.marker == JPEG_M_EOI {
+                committed = true;
+                return Status.Ok;
+            }
             continue;
         }
-        let payload = src[seg.payload_off..seg.payload_off + seg.payload_len];
+        let payload = jpeg_slice(src, seg.payload_off, seg.payload_off + seg.payload_len);
         if seg.marker == JPEG_M_APP1 {
             let ast = jpeg_write_app1(payload, opts, out);
             guard ast.ok() else { return ast; }

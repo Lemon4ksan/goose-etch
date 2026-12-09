@@ -263,22 +263,23 @@ checkfree fn mp4_scale_duration_ms(dur: u64, timescale: u32) -> u64 {
     return (dur / ts) * 1000 + ((dur % ts) * 1000) / ts;
 }
 
-fn mp4_read_versioned_ts_dur(src: const u8[:], box: Mp4Box) -> u32, u64, bool {
-    let plen = box.end - box.payload_start;
-    guard box.payload_start >= 0 && box.end <= src.len && plen >= MP4_FULLBOX_HDR_SIZE else {
-        return 0, 0, false;
-    }
-    let ver = src[box.payload_start];
+checkfree fn mp4_read_versioned_ts_dur(src: const u8[:], box: Mp4Box) -> u32, u64, bool {
+    let ps = box.payload_start;
+    let end = box.end;
+    guard ps >= 0 && ps <= end && end <= src.len else { return 0, 0, false; }
+    let payload = src[ps..end];
+    guard payload.len >= MP4_FULLBOX_HDR_SIZE else { return 0, 0, false; }
+    let ver = payload[0];
     if ver == 0 {
-        guard plen >= 20 else { return 0, 0, false; }
-        let ts, _ = read_u32be(src, box.payload_start + 12);
-        let dur, _ = read_u32be(src, box.payload_start + 16);
+        guard payload.len >= 20 else { return 0, 0, false; }
+        let ts, _ = read_u32be(payload, 12);
+        let dur, _ = read_u32be(payload, 16);
         return ts, dur, true;
     }
     if ver == 1 {
-        guard plen >= 32 else { return 0, 0, false; }
-        let ts, _ = read_u32be(src, box.payload_start + 20);
-        let dur, _ = read_u64be(src, box.payload_start + 24);
+        guard payload.len >= 32 else { return 0, 0, false; }
+        let ts, _ = read_u32be(payload, 20);
+        let dur, _ = read_u64be(payload, 24);
         return ts, dur, true;
     }
     return 0, 0, false;
@@ -295,19 +296,21 @@ struct Mp4AudioInfo {
     valid:          bool = false,
 }
 
-fn mp4_parse_dops_box(src: const u8[:], box: Mp4Box, info: Mp4AudioInfo&) -> bool {
+checkfree fn mp4_parse_dops_box(src: const u8[:], box: Mp4Box, info: Mp4AudioInfo&) -> bool {
     let ps = box.payload_start;
-    let plen = box.end - ps;
-    guard ps >= 0 && box.end <= src.len && plen >= 11 else { return false; }
-    let ver = src[ps];
-    let ch = src[ps + 1];
+    let end = box.end;
+    guard ps >= 0 && ps <= end && end <= src.len else { return false; }
+    let payload = src[ps..end];
+    guard payload.len >= 11 else { return false; }
+    let ver = payload[0];
+    let ch = payload[1];
     guard ver == 0 && ch >= 1 else { return false; }
-    let map_fam = src[ps + 10];
+    let map_fam = payload[10];
     if map_fam != 0 {
         let ch_i64: i64 = ch;
-        guard plen >= 13 + ch_i64 else { return false; }
-        let sc = src[ps + 11];
-        let cc = src[ps + 12];
+        guard payload.len >= 13 && payload.len - 13 >= ch_i64 else { return false; }
+        let sc = payload[11];
+        let cc = payload[12];
         guard sc >= 1 && cc <= sc else { return false; }
     }
     info.channels = ch;
@@ -316,36 +319,32 @@ fn mp4_parse_dops_box(src: const u8[:], box: Mp4Box, info: Mp4AudioInfo&) -> boo
     return true;
 }
 
-fn mp4_parse_dfla_box(src: const u8[:], box: Mp4Box, info: Mp4AudioInfo&) -> bool {
-    let plen = box.end - box.payload_start;
-    guard box.payload_start >= 0 && box.end <= src.len && plen >= MP4_FULLBOX_HDR_SIZE + 38 else {
-        return false;
-    }
-    var p = box.payload_start + MP4_FULLBOX_HDR_SIZE;
+checkfree fn mp4_parse_dfla_box(src: const u8[:], box: Mp4Box, info: Mp4AudioInfo&) -> bool {
+    let ps = box.payload_start;
+    let end = box.end;
+    guard ps >= 0 && ps <= end && end <= src.len else { return false; }
+    let payload = src[ps..end];
+    guard payload.len >= MP4_FULLBOX_HDR_SIZE + 38 else { return false; }
+    var p: i64 = MP4_FULLBOX_HDR_SIZE;
     var is_last = false;
     var first_block = true;
     while !is_last {
-        guard box.end - p >= 4 else { return false; }
-        let h0 = src[p];
+        let h32, ok_hdr = read_u32be(payload, p);
+        guard ok_hdr else { return false; }
+        let h0 = (h32 >> 24) as! u8;
         is_last = (h0 & 0x80) != 0;
         let btype = h0 & 0x7F;
-        let blen_u, _ = read_u24be(src, p + 1);
-        let blen: i64 = blen_u;
+        let blen: i64 = h32 & 0x00FF_FFFF;
         p += 4;
-        guard blen >= 0 && blen <= box.end - p else { return false; }
+        guard blen >= 0 && blen <= payload.len - p else { return false; }
         if first_block {
             guard btype == 0 && blen == 34 else { return false; }
-            let sr0: u32 = src[p + 10];
-            let sr1: u32 = src[p + 11];
-            let sr2: u32 = src[p + 12];
-            let sr = (sr0 << 12) | (sr1 << 4) | (sr2 >> 4);
-            let ch_b = src[p + 12];
-            let bps_b = src[p + 13];
-            let ch:     u8  = ((ch_b >> 1) & 0x07) + 1;
-            let bps:    u8  = (((ch_b & 0x01) << 4) | (bps_b >> 4)) + 1;
-            let tot_hi: u64 = bps_b & 0x0F;
-            let tot_lo, _ = read_u32be(src, p + 14);
-            let total_samples = (tot_hi << 32) | tot_lo;
+            let w64, ok_si = read_u64be(payload, p + 10);
+            guard ok_si else { return false; }
+            let sr = ((w64 >> 44) & 0xFFFFF) as! u32;
+            let ch = (((w64 >> 41) & 0x07) as! u8) + 1;
+            let bps = (((w64 >> 36) & 0x1F) as! u8) + 1;
+            let total_samples = w64 & 0x0000_000F_FFFF_FFFF;
             guard sr > 0 else { return false; }
             info.sample_rate_hz = sr;
             info.channels = ch;
@@ -365,24 +364,28 @@ const MP4_ASC_SR_TABLE: u32[13] = [
     96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350,
 ];
 
-fn mp4_parse_btrt_box(src: const u8[:], box: Mp4Box, info: Mp4AudioInfo&) -> bool {
-    guard box.payload_start >= 0 && box.end <= src.len && box.end - box.payload_start >= 12 else {
-        return false;
-    }
-    let max_br, _ = read_u32be(src, box.payload_start + 4);
-    let avg_br, _ = read_u32be(src, box.payload_start + 8);
+checkfree fn mp4_parse_btrt_box(src: const u8[:], box: Mp4Box, info: Mp4AudioInfo&) -> bool {
+    let ps = box.payload_start;
+    let end = box.end;
+    guard ps >= 0 && ps <= end && end <= src.len else { return false; }
+    let payload = src[ps..end];
+    guard payload.len >= 12 else { return false; }
+    let max_br, _ = read_u32be(payload, 4);
+    let avg_br, _ = read_u32be(payload, 8);
     if info.max_bitrate == 0 { info.max_bitrate = max_br; }
     if info.avg_bitrate == 0 { info.avg_bitrate = avg_br; }
     return true;
 }
 
-fn mp4_parse_alac_box(src: const u8[:], box: Mp4Box, info: Mp4AudioInfo&) -> bool {
-    let plen = box.end - box.payload_start;
-    guard plen >= 28 else { return false; }
-    let p = box.payload_start + 4;
-    let bps = src[p + 5];
-    let ch = src[p + 9];
-    let sr, _ = read_u32be(src, p + 20);
+checkfree fn mp4_parse_alac_box(src: const u8[:], box: Mp4Box, info: Mp4AudioInfo&) -> bool {
+    let ps = box.payload_start;
+    let end = box.end;
+    guard ps >= 0 && ps <= end && end <= src.len else { return false; }
+    let payload = src[ps..end];
+    guard payload.len >= 28 else { return false; }
+    let bps = payload[9];
+    let ch = payload[13];
+    let sr, _ = read_u32be(payload, 24);
     if sr > 0 { info.sample_rate_hz = sr; }
     if ch > 0 { info.channels = ch; }
     if bps > 0 { info.bit_depth = bps; }
@@ -390,12 +393,13 @@ fn mp4_parse_alac_box(src: const u8[:], box: Mp4Box, info: Mp4AudioInfo&) -> boo
     return true;
 }
 
-fn mp4_read_esds_len(src: const u8[:], pos: i64&, end: i64) -> i64, bool {
+checkfree fn mp4_read_esds_len(payload: const u8[:], pos: i64&) -> i64, bool {
     var val: i64 = 0;
     for _ in 4 {
-        guard pos < end else { return 0, false; }
-        let b = src[pos];
-        pos += 1;
+        let i: i64 = pos;
+        guard i >= 0 && i < payload.len else { return 0, false; }
+        let b = payload[i];
+        pos = i + 1;
         val = (val << 7) | (b & 0x7F);
         if (b & 0x80) == 0 {
             return val, true;
@@ -404,82 +408,86 @@ fn mp4_read_esds_len(src: const u8[:], pos: i64&, end: i64) -> i64, bool {
     return val, true;
 }
 
-fn mp4_parse_asc_info(asc: const u8[:], info: Mp4AudioInfo&) {
+checkfree fn mp4_asc_read_bits(asc: const u8[:], bit_pos: i64&, nbits: i64) -> u32, bool {
+    let base: i64 = bit_pos;
+    guard base >= 0 && nbits >= 0 && base + nbits <= asc.len * 8 else { return 0, false; }
+    var acc: u32 = 0;
+    for k in nbits {
+        let bp = base + k;
+        let byte_idx = bp >> 3;
+        guard byte_idx >= 0 && byte_idx < asc.len else { return 0, false; }
+        let bit: u32 = (asc[byte_idx] >> ((7 - (bp & 7)) as! u32)) & 1;
+        acc = (acc << 1) | bit;
+    }
+    bit_pos = base + nbits;
+    return acc, true;
+}
+
+checkfree fn mp4_parse_asc_info(asc: const u8[:], info: Mp4AudioInfo&) {
     guard asc.len >= 2 else { return; }
-    let b0: u32 = asc[0];
-    var aot = b0 >> 3;
-    var bit_pos: i64 = 5;
+    var bit_pos: i64 = 0;
+    let aot, ok0 = mp4_asc_read_bits(asc, bit_pos, 5);
+    guard ok0 else { return; }
     if aot == 31 && asc.len >= 3 {
-        let w, _ = read_u32be(asc, 0);
-        aot = 32 + ((w >> 21) & 0x3F);
-        bit_pos = 11;
+        let _, _ = mp4_asc_read_bits(asc, bit_pos, 6);
     }
-    let _ = aot;
-    let total_bits = asc.len * 8;
-    guard bit_pos + 8 <= total_bits else { return; }
-    var sr_idx: u32 = 0;
-    for k in 4 {
-        let bp = bit_pos + k;
-        let bit = (asc[bp / 8] >> ((7 - (bp % 8)) as! u32)) & 1;
-        sr_idx = (sr_idx << 1) | bit;
-    }
-    bit_pos += 4;
+    guard bit_pos + 8 <= asc.len * 8 else { return; }
+    let sr_idx, ok_sr = mp4_asc_read_bits(asc, bit_pos, 4);
+    guard ok_sr else { return; }
     var sr: u32 = 0;
     if sr_idx == 15 {
-        guard bit_pos + 24 <= total_bits else { return; }
-        for k in 24 {
-            let bp = bit_pos + k;
-            let bit = (asc[bp / 8] >> ((7 - (bp % 8)) as! u32)) & 1;
-            sr = (sr << 1) | bit;
-        }
-        bit_pos += 24;
+        let raw_sr, ok24 = mp4_asc_read_bits(asc, bit_pos, 24);
+        guard ok24 else { return; }
+        sr = raw_sr;
     } else if (sr_idx as i64) < 13 {
         sr = MP4_ASC_SR_TABLE[sr_idx as i64];
     }
-    guard bit_pos + 4 <= total_bits else { return; }
-    var ch: u32 = 0;
-    for k in 4 {
-        let bp = bit_pos + k;
-        let bit = (asc[bp / 8] >> ((7 - (bp % 8)) as! u32)) & 1;
-        ch = (ch << 1) | bit;
-    }
+    let ch, ok_ch = mp4_asc_read_bits(asc, bit_pos, 4);
+    guard ok_ch else { return; }
     if sr > 0 { info.sample_rate_hz = sr; }
     if ch >= 1 && ch <= 6 { info.channels = ch as! u8; }
     if ch == 7 { info.channels = 8; }
     if sr > 0 && info.channels > 0 { info.valid = true; }
 }
 
-fn mp4_parse_esds_box(src: const u8[:], box: Mp4Box, info: Mp4AudioInfo&) -> bool {
-    let plen = box.end - box.payload_start;
-    guard plen >= MP4_FULLBOX_HDR_SIZE + 5 else { return false; }
-    var p = box.payload_start + MP4_FULLBOX_HDR_SIZE;
-    if src[p] == 0x03 {
-        p += 1;
-        let dlen, ok = mp4_read_esds_len(src, p, box.end);
-        guard ok && dlen >= 3 && p + 3 <= box.end else { return false; }
-        let flags = src[p + 2];
+checkfree fn mp4_parse_esds_box(src: const u8[:], box: Mp4Box, info: Mp4AudioInfo&) -> bool {
+    let ps = box.payload_start;
+    let end = box.end;
+    guard ps >= 0 && ps <= end && end <= src.len else { return false; }
+    let payload = src[ps..end];
+    guard payload.len >= MP4_FULLBOX_HDR_SIZE + 5 else { return false; }
+    var p: i64 = MP4_FULLBOX_HDR_SIZE;
+    if payload[4] == 0x03 {
+        p = 5;
+        let dlen, ok = mp4_read_esds_len(payload, p);
+        let f_idx = p + 2;
+        guard ok && dlen >= 3 && p >= 0 && f_idx >= 0 && f_idx < payload.len else { return false; }
+        let flags = payload[f_idx];
         p += 3;
         if (flags & 0x80) != 0 { p += 2; }
         if (flags & 0x40) != 0 {
-            guard p < box.end else { return false; }
-            p += 1 + (src[p] as i64);
+            guard p >= 0 && p < payload.len else { return false; }
+            p += 1 + (payload[p] as i64);
         }
         if (flags & 0x20) != 0 { p += 2; }
     }
-    guard p < box.end && src[p] == 0x04 else { return true; }
+    guard p >= 0 && p < payload.len && payload[p] == 0x04 else { return true; }
     p += 1;
-    let dlen, ok = mp4_read_esds_len(src, p, box.end);
-    guard ok && dlen >= 13 && p + 13 <= box.end else { return false; }
-    let max_br, _ = read_u32be(src, p + 5);
-    let avg_br, _ = read_u32be(src, p + 9);
+    let dlen, ok = mp4_read_esds_len(payload, p);
+    guard ok && dlen >= 13 && p >= 0 && p <= payload.len - 13 else { return false; }
+    let max_br, _ = read_u32be(payload, p + 5);
+    let avg_br, _ = read_u32be(payload, p + 9);
     if max_br > 0 && info.max_bitrate == 0 { info.max_bitrate = max_br; }
     if avg_br > 0 && info.avg_bitrate == 0 { info.avg_bitrate = avg_br; }
     p += 13;
-    if p < box.end && src[p] == 0x05 {
+    if p >= 0 && p < payload.len && payload[p] == 0x05 {
         p += 1;
-        let slen, ok2 = mp4_read_esds_len(src, p, box.end);
-        if ok2 && slen >= 2 && p + slen <= box.end {
-            mp4_parse_asc_info(src[p..p + slen], info);
+        let slen, ok2 = mp4_read_esds_len(payload, p);
+        if ok2 && slen >= 2 && p >= 0 {
+            let asc_end = p + slen;
+            if asc_end >= p && asc_end <= payload.len {
+                mp4_parse_asc_info(payload[p..asc_end], info);
+            }
         }
     }
     return true;
@@ -591,8 +599,8 @@ fn mp4_parse_stsd_track(
 }
 
 fn mp4_parse_trak(src: const u8[:], trak: Mp4Box, best_audio: Mp4AudioInfo&, meta: TagMeta&) {
-    var handler:    u32 = 0;
-    var trk_dur_ms: u64 = 0;
+    var handler: u32 = 0;
+    var audio = Mp4AudioInfo { .. };
     var has_stsd = false;
     var stsd_box = Mp4Box { .. };
     var p = trak.payload_start;
@@ -610,7 +618,7 @@ fn mp4_parse_trak(src: const u8[:], trak: Mp4Box, best_audio: Mp4AudioInfo&, met
                 } else if mchild.box_type == MP4_BOX_MDHD {
                     let ts, dur, ok_md = mp4_read_versioned_ts_dur(src, mchild);
                     if ok_md && ts > 0 && dur > 0 {
-                        trk_dur_ms = mp4_scale_duration_ms(dur, ts);
+                        audio.duration_ms = mp4_scale_duration_ms(dur, ts);
                     }
                 } else if mchild.box_type == MP4_BOX_MINF {
                     var ip = mchild.payload_start;
@@ -640,7 +648,6 @@ fn mp4_parse_trak(src: const u8[:], trak: Mp4Box, best_audio: Mp4AudioInfo&, met
 
     if handler == MP4_HANDLER_SOUN {
         meta.media_kind = MediaKind.Audio;
-        var audio = Mp4AudioInfo { duration_ms: trk_dur_ms, .. };
         if has_stsd {
             mp4_parse_stsd_track(src, stsd_box, handler, audio, meta);
         }
@@ -703,54 +710,6 @@ fn mp4_decode_data_text(src: const u8[:], dbox: Mp4Box, out: u8[..512]&) -> bool
         return out.len > 0;
     }
     return false;
-}
-
-fn mp4_push_u16_dec(v: u16, out: u8[..32]&) {
-    if v == 0 {
-        out.push('0');
-        return;
-    }
-    var tmp: u8[..8] = [];
-    var n:   u16     = v;
-    while n > 0 {
-        tmp.push(('0' + (n % 10)) as! u8);
-        n /= 10;
-    }
-    var j = tmp.len - 1;
-    while j >= 0 {
-        out.push(tmp[j]);
-        j -= 1;
-    }
-}
-
-fn mp4_format_u16_pair(num: u16, total: u16, out: u8[..32]&) {
-    out.clear();
-    mp4_push_u16_dec(num, out);
-    if total > 0 {
-        out.push('/');
-        mp4_push_u16_dec(total, out);
-    }
-}
-
-fn mp4_parse_u16_pair_text(s: const u8[:]) -> u16, u16 {
-    var i: i64 = 0;
-    while i < s.len && (s[i] == ' ' || s[i] == '\t') { i += 1; }
-    var n1: u32 = 0;
-    while i < s.len && s[i] >= '0' && s[i] <= '9' {
-        n1 = min(n1 * 10 + (s[i] - '0'), 65535);
-        i += 1;
-    }
-    var n2: u32 = 0;
-    while i < s.len && (s[i] == ' ' || s[i] == '\t') { i += 1; }
-    if i < s.len && s[i] == '/' {
-        i += 1;
-        while i < s.len && (s[i] == ' ' || s[i] == '\t') { i += 1; }
-        while i < s.len && s[i] >= '0' && s[i] <= '9' {
-            n2 = min(n2 * 10 + (s[i] - '0'), 65535);
-            i += 1;
-        }
-    }
-    return n1 as! u16, n2 as! u16;
 }
 
 fn mp4_fourcc_to_key(fourcc: u32, out: u8[..16]&) -> bool {
@@ -917,13 +876,15 @@ fn mp4_handle_ilst_pair(
             tot = t_val;
         }
         var pair_buf: u8[..32] = [];
-        mp4_format_u16_pair(num, tot, pair_buf);
+        let _ = format_u16_pair(pair_buf, num, tot);
         let key: const u8[:] = if box_type == MP4_ATOM_TRKN { "trkn" } else { "disk" };
         let _ = bag.set_text(key, pair_buf[..]);
     } else if mp4_decode_data_text(src, dbox, txt_buf) {
         let key: const u8[:] = if box_type == MP4_ATOM_TRKN { "trkn" } else { "disk" };
         let _ = bag.set_text(key, txt_buf[..]);
-        num, tot = mp4_parse_u16_pair_text(txt_buf[..]);
+        let p_num, p_tot, _ = parse_u16_pair(txt_buf[..]);
+        num = p_num;
+        tot = p_tot;
     }
     if box_type == MP4_ATOM_TRKN {
         if num > 0 { meta.track_num = num; meta.found = true; }
@@ -972,12 +933,12 @@ fn mp4_handle_gnre_or_tmpo(
             bpm = b_val;
         }
     } else if mp4_decode_data_text(src, dbox, txt_buf) {
-        let p1, _ = mp4_parse_u16_pair_text(txt_buf[..]);
+        let p1, _, _ = parse_u16_pair(txt_buf[..]);
         bpm = p1;
     }
     if bpm > 0 {
         var bbuf: u8[..32] = [];
-        mp4_format_u16_pair(bpm, 0, bbuf);
+        let _ = push_u16_dec(bbuf, bpm);
         let _ = bag.set_text("tmpo", bbuf[..]);
         meta.bpm = bpm;
         meta.found = true;
@@ -1123,7 +1084,6 @@ fn mp4_read_moov<B>(
     }
 
     var best_audio = Mp4AudioInfo { .. };
-    var movie_dur_ms: u64 = 0;
     var ilst_state = Mp4IlstState { .. };
 
     var p = root.payload_start;
@@ -1133,7 +1093,7 @@ fn mp4_read_moov<B>(
         if child.box_type == MP4_BOX_MVHD {
             let ts, dur, ok_mv = mp4_read_versioned_ts_dur(moov_box, child);
             if ok_mv && ts > 0 && dur > 0 {
-                movie_dur_ms = mp4_scale_duration_ms(dur, ts);
+                meta.duration_ms = mp4_scale_duration_ms(dur, ts);
             }
         } else if child.box_type == MP4_BOX_TRAK {
             mp4_parse_trak(moov_box, child, best_audio, meta);
@@ -1144,9 +1104,7 @@ fn mp4_read_moov<B>(
         }
         p = child.end;
     }
-    if movie_dur_ms > 0 {
-        meta.duration_ms = movie_dur_ms;
-    } else if best_audio.duration_ms > 0 {
+    if meta.duration_ms == 0 && best_audio.duration_ms > 0 {
         meta.duration_ms = best_audio.duration_ms;
     }
     if best_audio.valid {
@@ -1204,7 +1162,8 @@ fn mp4_probe_tags<B>(
     }
 
     var pos: i64 = 0;
-    while pos < head.len {
+    for _ in head.len / MP4_BOX_HDR_SIZE + 1 {
+        if pos >= head.len { break; }
         let box, st = mp4_peek_box_header(head, pos, head.len, Mp4BoundsMode.TopLevel);
         guard st.ok() else {
             if pos == 0 && st == Status.CorruptedData {
@@ -1404,7 +1363,8 @@ fn mp4_heif_parse_iprp(
         if plen >= 8 {
             let ver = src[ps];
             let flags = src[ps + 3];
-            let entries, _ = read_u32be(src, ps + 4);
+            let entries_u32, _ = read_u32be(src, ps + 4);
+            let entries: i64 = entries_u32;
             var mp = ps + 8;
             for _ in entries {
                 var iid: u32 = 0;
@@ -1514,8 +1474,9 @@ fn mp4_heif_parse_iloc(
         p += 2; // data_reference_index
         let base_off, ok_b = mp4_read_nbytes_u64(src, p, base_sz);
         guard ok_b else { return 0, 0, false; }
-        let ext_cnt, ok_e = read_u16be(src, p);
+        let ext_cnt_u16, ok_e = read_u16be(src, p);
         guard ok_e else { return 0, 0, false; }
+        let ext_cnt: i64 = ext_cnt_u16;
         p += 2;
 
         for ext_i in ext_cnt {
@@ -1560,7 +1521,8 @@ fn mp4_extract_heif_exif(src: const u8[:]) -> Mp4HeifInfo, Status {
     var is_heif = false;
     var has_meta = false;
     var meta_box = Mp4Box { .. };
-    while pos < src.len {
+    for _ in src.len / MP4_BOX_HDR_SIZE + 1 {
+        if pos >= src.len { break; }
         let box, st = mp4_next_box(src, pos, src.len, Mp4BoundsMode.TopLevel);
         guard st.ok() else {
             if pos == 0 && st == Status.CorruptedData { return Mp4HeifInfo { .. }, Status.InvalidFormat; }
@@ -1792,7 +1754,10 @@ fn mp4_pick_pair(
 ) -> u16, u16 {
     if m_num > 0 || m_tot > 0 { return m_num, m_tot; }
     let s = mp4_bag_pick(bag, k0, k1, k2);
-    if s.len > 0 { return mp4_parse_u16_pair_text(s); }
+    if s.len > 0 {
+        let a, b, _ = parse_u16_pair(s);
+        return a, b;
+    }
     return 0, 0;
 }
 
@@ -2198,7 +2163,8 @@ fn mp4_rewrite_tags<B>(
     var has_after_free = false;
     var after_free = Mp4Box { .. };
 
-    while pos < src.len {
+    for _ in src.len / MP4_BOX_HDR_SIZE + 1 {
+        if pos >= src.len { break; }
         let box, st = mp4_next_box(src, pos, src.len, Mp4BoundsMode.TopLevel);
         guard st.ok() else {
             return if pos == 0 { Status.InvalidFormat } else { Status.CorruptedData };

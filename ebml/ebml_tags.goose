@@ -78,18 +78,22 @@ struct EbmlElem {
     is_unknown_size: bool = false,
 }
 
+checkfree inline fn ebml_sub(src: const u8[:], start: i64, end: i64) -> const u8[:] {
+    guard start >= 0 && start <= end && end <= src.len else { return src[..0]; }
+    return src[start..end];
+}
+
+checkfree inline fn payload(elem: EbmlElem, src: const u8[:]) -> const u8[:] {
+    return ebml_sub(src, elem.payload_start, elem.end);
+}
+
 checkfree fn ebml_vint_width(b0: u8) -> i64 {
-    if b0 == 0 { return 0; }
-    var mask: u8 = 0x80;
-    for w in 1..9 {
-        if (b0 & mask) != 0 { return w; }
-        mask >>= 1;
-    }
-    return 0;
+    guard b0 != 0 else { return 0; }
+    return clz(b0) - 55;
 }
 
 checkfree inline fn ebml_be_u64(sub: const u8[:]) -> u64 {
-    var v: u64 = 0;
+    var v = 0 as u64;
     for b in sub {
         v = (v << 8) | b;
     }
@@ -103,12 +107,13 @@ fn ebml_read_vint_id(
     mode: EbmlBoundsMode,
 ) -> u32, i64, Status {
     let trunc_st = if mode == EbmlBoundsMode.TopLevel { Status.NeedMore } else { Status.CorruptedData };
-    guard pos >= 0 && end >= pos && end <= buf.len else { return 0, pos, Status.CorruptedData; }
-    guard pos < end else { return 0, pos, trunc_st; }
-    let w = ebml_vint_width(buf[pos]);
+    guard pos >= 0 && pos <= end && end <= buf.len else { return 0, pos, Status.CorruptedData; }
+    let tail = buf[pos..end];
+    guard tail.len > 0 else { return 0, pos, trunc_st; }
+    let w = ebml_vint_width(tail[0]);
     guard w >= 1 && w <= EBML_MAX_ID_BYTES else { return 0, pos, Status.InvalidFormat; }
-    guard end - pos >= w else { return 0, pos, trunc_st; }
-    let val = ebml_be_u64(buf[pos..pos + w]) as! u32;
+    guard w <= tail.len else { return 0, pos, trunc_st; }
+    let val = ebml_be_u64(tail[..w]) as! u32;
     let marker:    u32 = (1 as u32) << ((7 * w) as! u32);
     let data_mask: u32 = marker - 1;
     let data_bits = val & data_mask;
@@ -123,12 +128,13 @@ fn ebml_read_vint_size(
     mode: EbmlBoundsMode,
 ) -> u64, bool, i64, Status {
     let trunc_st = if mode == EbmlBoundsMode.TopLevel { Status.NeedMore } else { Status.CorruptedData };
-    guard pos >= 0 && end >= pos && end <= buf.len else { return 0, false, pos, Status.CorruptedData; }
-    guard pos < end else { return 0, false, pos, trunc_st; }
-    let w = ebml_vint_width(buf[pos]);
+    guard pos >= 0 && pos <= end && end <= buf.len else { return 0, false, pos, Status.CorruptedData; }
+    let tail = buf[pos..end];
+    guard tail.len > 0 else { return 0, false, pos, trunc_st; }
+    let w = ebml_vint_width(tail[0]);
     guard w >= 1 && w <= EBML_MAX_SIZE_BYTES else { return 0, false, pos, Status.InvalidFormat; }
-    guard end - pos >= w else { return 0, false, pos, trunc_st; }
-    let raw = ebml_be_u64(buf[pos..pos + w]);
+    guard w <= tail.len else { return 0, false, pos, trunc_st; }
+    let raw = ebml_be_u64(tail[..w]);
     let mask: u64 = if w == 8 {
         0x00FF_FFFF_FFFF_FFFF
     } else {
@@ -263,8 +269,8 @@ checkfree fn ebml_mul_u64_u128(a: u64, b: u64) -> u64, u64 {
 
 checkfree fn ebml_div_u128_u64(hi: u64, lo: u64, d: u64) -> u64, bool {
     guard d > 0 && hi < d else { return 0, false; }
-    var rem: u64 = hi;
-    var q:   u64 = 0;
+    var rem = hi;
+    var q = 0 as u64;
     for i in 64 {
         let bit = (lo >> ((63 - i) as! u32)) & 1;
         rem = (rem << 1) | bit;
@@ -352,7 +358,7 @@ fn ebml_parse_info(
             state.has_duration = true;
         } else if c.id == EBML_ID_TITLE {
             var tbuf: u8[..512] = [];
-            let raw = trim_before_nul(src[c.payload_start..c.end]);
+            let raw = trim_before_nul(c.payload(src));
             if raw.len > 0 && cp1251_normalize_text(raw, tbuf) && tbuf.len > 0 {
                 if meta.title_len == 0 {
                     meta.set_title(tbuf[..]);
@@ -363,10 +369,10 @@ fn ebml_parse_info(
                 state.has_info_title = true;
             }
         } else if c.id == EBML_ID_MUXING_APP {
-            let raw = trim_before_nul(src[c.payload_start..c.end]);
+            let raw = trim_before_nul(c.payload(src));
             if raw.len > 0 { let _ = cp1251_normalize_text(raw, mux_buf); }
         } else if c.id == EBML_ID_WRITING_APP {
-            let raw = trim_before_nul(src[c.payload_start..c.end]);
+            let raw = trim_before_nul(c.payload(src));
             if raw.len > 0 { let _ = cp1251_normalize_text(raw, wrt_buf); }
         }
     }
@@ -466,7 +472,7 @@ fn ebml_parse_tracks(src: const u8[:], tracks: EbmlElem, meta: TagMeta&) -> Stat
         p = entry.end;
         guard entry.id == EBML_ID_TRACK_ENTRY else { continue; }
 
-        var ttype: u64 = 0;
+        var ttype = 0 as u64;
         var codec_id = src[0..0];
         var priv = src[0..0];
         var sr:  u32 = 0;
@@ -484,9 +490,9 @@ fn ebml_parse_tracks(src: const u8[:], tracks: EbmlElem, meta: TagMeta&) -> Stat
                 guard ok else { return Status.CorruptedData; }
                 ttype = v;
             } else if c.id == EBML_ID_CODEC_ID {
-                codec_id = trim_before_nul(src[c.payload_start..c.end]);
+                codec_id = trim_before_nul(c.payload(src));
             } else if c.id == EBML_ID_CODEC_PRIVATE {
-                priv = src[c.payload_start..c.end];
+                priv = c.payload(src);
             } else if c.id == EBML_ID_AUDIO {
                 has_aud_elem = true;
                 let ast = ebml_parse_audio_elem(src, c, sr, ch, bps);
@@ -536,27 +542,6 @@ struct EbmlTagState {
     cover_overflowed: bool = false,
 }
 
-fn ebml_parse_u16_pair(s: const u8[:]) -> u16, u16 {
-    var i: i64 = 0;
-    while i < s.len && (s[i] == ' ' || s[i] == '\t') { i += 1; }
-    var n1: u32 = 0;
-    while i < s.len && s[i] >= '0' && s[i] <= '9' {
-        n1 = min(n1 * 10 + (s[i] - '0'), 65535);
-        i += 1;
-    }
-    var n2: u32 = 0;
-    while i < s.len && (s[i] == ' ' || s[i] == '\t') { i += 1; }
-    if i < s.len && s[i] == '/' {
-        i += 1;
-        while i < s.len && (s[i] == ' ' || s[i] == '\t') { i += 1; }
-        while i < s.len && s[i] >= '0' && s[i] <= '9' {
-            n2 = min(n2 * 10 + (s[i] - '0'), 65535);
-            i += 1;
-        }
-    }
-    return n1 as! u16, n2 as! u16;
-}
-
 fn ebml_apply_simple_tag(
     raw_key: const u8[:],
     raw_val: const u8[:],
@@ -600,15 +585,15 @@ fn ebml_apply_simple_tag(
     } else if ascii_ieq(k, "ENCODER") {
         meta.set_encoder(val);
     } else if ascii_ieq(k, "PART_NUMBER") || ascii_ieq(k, "TRACKNUMBER") || ascii_ieq(k, "TRACK") {
-        let tn, tt = ebml_parse_u16_pair(val);
+        let tn, tt, _ = parse_u16_pair(val);
         if tn > 0 { meta.track_num = tn; }
         if tt > 0 { meta.track_total = tt; }
     } else if ascii_ieq(k, "DISCNUMBER") {
-        let dn, dt = ebml_parse_u16_pair(val);
+        let dn, dt, _ = parse_u16_pair(val);
         if dn > 0 { meta.disc_num = dn; }
         if dt > 0 { meta.disc_total = dt; }
     } else if ascii_ieq(k, "BPM") {
-        let bpm, _ = ebml_parse_u16_pair(val);
+        let bpm, _, _ = parse_u16_pair(val);
         if bpm > 0 { meta.bpm = bpm; }
     }
 }
@@ -631,11 +616,19 @@ fn ebml_parse_simple_tag_tree(
 ) -> Status {
     var stack: EbmlSimpleFrame[..5] = [];
     stack.push(EbmlSimpleFrame { pos: root.payload_start, end: root.end, .. });
-    while stack.len > 0 {
+    let max_steps = max(root.end - root.payload_start, 0) * 2 + 2;
+    for _ in max_steps {
+        guard stack.len > 0 else { break; }
         let idx = stack.len - 1;
         if stack[idx].pos >= stack[idx].end {
             let f = stack[idx];
-            ebml_apply_simple_tag(src[f.name_start..f.name_end], src[f.val_start..f.val_end], bag, meta, state);
+            ebml_apply_simple_tag(
+                ebml_sub(src, f.name_start, f.name_end),
+                ebml_sub(src, f.val_start, f.val_end),
+                bag,
+                meta,
+                state,
+            );
             stack.resize(idx);
             continue;
         }
@@ -773,12 +766,12 @@ fn ebml_parse_attachments<B>(
             guard ast.ok() else { return ast; }
             ap = c.end;
             if c.id == EBML_ID_FILE_NAME {
-                fname = trim_before_nul(src[c.payload_start..c.end]);
+                fname = trim_before_nul(c.payload(src));
             } else if c.id == EBML_ID_FILE_MIME {
-                fmime = trim_before_nul(src[c.payload_start..c.end]);
+                fmime = trim_before_nul(c.payload(src));
             } else if c.id == EBML_ID_FILE_DATA {
                 foff = c.payload_start;
-                fdata = src[c.payload_start..c.end];
+                fdata = c.payload(src);
             }
         }
         guard fdata.len > 0 else { continue; }
@@ -832,36 +825,32 @@ fn ebml_parse_seek_head(
         p = sk.end;
         guard sk.id == EBML_ID_SEEK else { continue; }
         var sid:  u32 = 0;
-        var spos: u64 = 0;
+        var spos: i64 = -1;
         var has_id = false;
-        var has_pos = false;
         var sp = sk.payload_start;
         while sp < sk.end {
             let c, cst = ebml_next_element(src, sp, sk.end, EbmlBoundsMode.Nested);
             guard cst.ok() else { return cst; }
             sp = c.end;
             if c.id == EBML_ID_SEEK_ID {
-                let len = c.end - c.payload_start;
-                if len >= 1 && len <= 4 {
-                    sid = ebml_be_u64(src[c.payload_start..c.end]) as! u32;
+                let pay = c.payload(src);
+                if pay.len >= 1 && pay.len <= 4 {
+                    sid = ebml_be_u64(pay) as! u32;
                     has_id = true;
                 }
             } else if c.id == EBML_ID_SEEK_POS {
                 let v, ok = ebml_read_uint(src, c.payload_start, c.end);
                 if ok {
-                    spos = v;
-                    has_pos = true;
+                    spos = if v <= EBML_MAX_I64_U64 { v as! i64 } else { -1 };
                 }
             }
         }
-        if has_id && has_pos && spos <= EBML_MAX_I64_U64 {
-            let abs_off = seg_start + (spos as! i64);
-            if abs_off >= seg_start {
-                if sid == EBML_ID_TAGS && hints.tags_off < 0 {
-                    hints.tags_off = abs_off;
-                } else if sid == EBML_ID_ATTACHMENTS && hints.atts_off < 0 {
-                    hints.atts_off = abs_off;
-                }
+        if has_id && spos >= 0 && spos <= (EBML_MAX_I64_U64 as! i64) - seg_start {
+            let abs_off = seg_start + spos;
+            if sid == EBML_ID_TAGS && hints.tags_off < 0 {
+                hints.tags_off = abs_off;
+            } else if sid == EBML_ID_ATTACHMENTS && hints.atts_off < 0 {
+                hints.atts_off = abs_off;
             }
         }
     }
@@ -883,7 +872,8 @@ fn ebml_read_elements<B>(
     var state = EbmlTagState { .. };
     var info_state = EbmlInfoState { .. };
     var p: i64 = 0;
-    while p < chunk.len {
+    for _ in chunk.len {
+        guard p < chunk.len else { break; }
         let elem, st = ebml_next_element(chunk, p, chunk.len, EbmlBoundsMode.TopLevel);
         guard st.ok() else { return st; }
         p = elem.end;
@@ -918,7 +908,7 @@ fn ebml_open_segment(src: const u8[:]) -> i64, i64, Status {
         guard sst.ok() else { return 0, 0, Status.InvalidFormat; }
         hp = sub.end;
         if sub.id == EBML_ID_DOC_TYPE {
-            let dt = trim_before_nul(src[sub.payload_start..sub.end]);
+            let dt = trim_before_nul(sub.payload(src));
             guard dt.len == 0 || ascii_ieq(dt, "webm") || ascii_ieq(dt, "matroska") else {
                 return 0, 0, Status.UnsupportedFormat;
             }
@@ -926,7 +916,8 @@ fn ebml_open_segment(src: const u8[:]) -> i64, i64, Status {
     }
 
     var p = hdr.end;
-    while p < src.len {
+    for _ in src.len {
+        guard p < src.len else { break; }
         let seg, est = ebml_peek_element(src, p, src.len, EbmlBoundsMode.TopLevel);
         guard est.ok() else { return 0, 0, est; }
         if seg.id == EBML_ID_SEGMENT {
@@ -1080,8 +1071,70 @@ fn ebml_find_tag_spans<S>(src: const u8[:], spans_out: S&) -> Status {
     return Status.Ok;
 }
 
-// Marks top-level Segment `Tags` and `Attachments` elements in `buf` as EBML `Void` (`0xEC`)
-// and zeros their payload bytes in place without shifting subsequent Cluster offsets.
+fn ebml_void_elem(buf: u8[:], elem: EbmlElem) -> Status {
+    let elem_off = elem.offset;
+    let elem_end = elem.end;
+    guard elem_off >= 0 && elem_end - elem_off >= 2 && elem_end <= buf.len else {
+        return Status.CorruptedData;
+    }
+    var span = buf[elem_off..elem_end];
+    let id_len = max(elem.size_vint_off - elem_off, 1);
+    let vw = if span.len <= 128 {
+        1
+    } else {
+        min(elem.size_vint_len + id_len - 1, EBML_MAX_SIZE_BYTES)
+    };
+    guard vw >= 1 && span.len >= 1 + vw else {
+        return Status.CorruptedData;
+    }
+    let void_payload: u64 = (span.len - 1 - vw) as! u64;
+    span[0] = EBML_ID_VOID as! u8;
+    var vint = span[1..1 + vw];
+    for &b, k in vint {
+        let shift = ((vw - 1 - k) * 8) as! u32;
+        b = ((void_payload >> shift) & 0xFF) as! u8;
+    }
+    let marker: u8 = (0x80 >> ((vw - 1) as! u32)) as! u8;
+    span[1] |= marker;
+    for &b in span[1 + vw..] {
+        b = 0;
+    }
+    return Status.Ok;
+}
+
+fn ebml_strip_info_in_place(buf: u8[:], info: EbmlElem) -> Status {
+    var has_priv = false;
+    var p = info.payload_start;
+    while p < info.end {
+        let c, cst = ebml_next_element(buf, p, info.end, EbmlBoundsMode.Nested);
+        guard cst.ok() else {
+            return cst;
+        }
+        if c.id == EBML_ID_TITLE || c.id == EBML_ID_MUXING_APP || c.id == EBML_ID_WRITING_APP {
+            has_priv = true;
+        }
+        p = c.end;
+    }
+    if !has_priv {
+        return Status.Ok;
+    }
+    p = info.payload_start;
+    while p < info.end {
+        let c, _ = ebml_next_element(buf, p, info.end, EbmlBoundsMode.Nested);
+        let next_p = c.end;
+        if c.id == EBML_ID_TITLE || c.id == EBML_ID_MUXING_APP || c.id == EBML_ID_WRITING_APP || c.id == EBML_ID_CRC32 {
+            let vst = ebml_void_elem(buf, c);
+            guard vst.ok() else {
+                return vst;
+            }
+        }
+        p = next_p;
+    }
+    return Status.Ok;
+}
+
+// Marks top-level Segment `Tags` and `Attachments` elements (plus `Info` title/app tags) in `buf`
+// as EBML `Void` (`0xEC`) and zeros their payload bytes in place without shifting Cluster offsets.
 //
 // Example:
 //   let st = ebml_strip_tags_in_place(mkv_buf[..]);
@@ -1089,11 +1142,19 @@ fn ebml_strip_tags_in_place(buf: u8[:]) -> Status {
     let seg_start, seg_end, seg_st = ebml_open_segment(buf);
     guard seg_st.ok() else { return seg_st; }
 
-    // Validate full sibling chain before mutating so truncated elements fail closed cleanly.
+    // Validate full sibling chain (and Info children) before mutating so truncated elements fail closed cleanly.
     var p = seg_start;
     while p < seg_end {
         let elem, est = ebml_next_element(buf, p, seg_end, EbmlBoundsMode.Nested);
         guard est.ok() else { return est; }
+        if elem.id == EBML_ID_INFO {
+            var ip = elem.payload_start;
+            while ip < elem.end {
+                let ic, icst = ebml_next_element(buf, ip, elem.end, EbmlBoundsMode.Nested);
+                guard icst.ok() else { return icst; }
+                ip = ic.end;
+            }
+        }
         if elem.is_unknown_size { break; }
         p = elem.end;
     }
@@ -1103,23 +1164,11 @@ fn ebml_strip_tags_in_place(buf: u8[:]) -> Status {
         let elem, _ = ebml_next_element(buf, p, seg_end, EbmlBoundsMode.Nested);
         let elem_end = elem.end;
         if elem.id == EBML_ID_TAGS || elem.id == EBML_ID_ATTACHMENTS {
-            let elem_len = elem_end - elem.offset;
-            let vw = min(elem.size_vint_len + 3, EBML_MAX_SIZE_BYTES);
-            guard elem_len >= 1 + vw else { return Status.CorruptedData; }
-            let void_payload: u64 = (elem_len - 1 - vw) as! u64;
-            buf[elem.offset] = EBML_ID_VOID as! u8;
-            var rem = void_payload;
-            var j = vw - 1;
-            while j >= 0 {
-                buf[elem.offset + 1 + j] = (rem & 0xFF) as! u8;
-                rem >>= 8;
-                j -= 1;
-            }
-            let marker: u8 = (0x80 >> ((vw - 1) as! u32)) as! u8;
-            buf[elem.offset + 1] = buf[elem.offset + 1] | marker;
-            for z in (elem.offset + 1 + vw)..elem_end {
-                buf[z] = 0;
-            }
+            let vst = ebml_void_elem(buf, elem);
+            guard vst.ok() else { return vst; }
+        } else if elem.id == EBML_ID_INFO {
+            let ist = ebml_strip_info_in_place(buf, elem);
+            guard ist.ok() else { return ist; }
         }
         if elem.is_unknown_size { break; }
         p = elem_end;
