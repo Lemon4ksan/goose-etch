@@ -99,7 +99,7 @@ jobs:
       - name: Install wasm32 and oracle dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang lld ffmpeg
+          sudo apt-get install -y clang lld ffmpeg libimage-exiftool-perl
       - name: Verify freestanding wasm32 test suites
         run: python tools/verify_wasm32.py
       - name: Run differential oracle (release)

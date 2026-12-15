@@ -358,7 +358,7 @@ def generate_fixtures(td: pathlib.Path) -> list[FixtureCase]:
 
     raw_jpg, jpg, raw_png, png = td / "raw.jpg", td / "s.jpg", td / "raw.png", td / "s.png"
     raw_webp, webp, raw_gif, gif, tif = td / "raw.webp", td / "s.webp", td / "raw.gif", td / "s.gif", td / "s.tif"
-    ff(["-f", "lavfi", "-i", "color=c=navy:s=24x16:d=0.04", "-frames:v", "1", str(raw_jpg)])
+    ff(["-f", "lavfi", "-i", "color=c=navy:s=24x16:d=0.04", "-frames:v", "1", "-flags:v", "+bitexact", str(raw_jpg)])
     ff(["-f", "lavfi", "-i", "color=c=plum:s=24x16:d=0.04", "-frames:v", "1", str(raw_png)])
     ff(["-f", "lavfi", "-i", "color=c=green:s=24x16:d=0.04", "-frames:v", "1", str(raw_webp)])
     ff(["-f", "lavfi", "-i", "color=c=red:s=24x16:d=0.04", "-frames:v", "1", str(raw_gif)])
@@ -370,7 +370,8 @@ def generate_fixtures(td: pathlib.Path) -> list[FixtureCase]:
         raw_webp.read_bytes(),
         raw_gif.read_bytes(),
     )
-    jpg.write_bytes(jb[:2] + b"\xff\xe1" + struct.pack(">H", 8 + len(tiff_exif)) + b"Exif\x00\x00" + tiff_exif + jb[2:])
+    jpeg_com = b"\xff\xfe" + struct.pack(">H", 2 + len(b"JpegNote")) + b"JpegNote"
+    jpg.write_bytes(jb[:2] + jpeg_com + b"\xff\xe1" + struct.pack(">H", 8 + len(tiff_exif)) + b"Exif\x00\x00" + tiff_exif + jb[2:])
     png.write_bytes(
         pb[:-12] + _png_chunk(b"tEXt", b"Title\x00PngT") + _png_chunk(b"tEXt", b"Artist\x00PngA")
         + _png_chunk(b"eXIf", tiff_exif) + pb[-12:]
@@ -402,7 +403,7 @@ def generate_fixtures(td: pathlib.Path) -> list[FixtureCase]:
         FixtureCase("apev2_wv", wv, "Ape", "Audio", strip_may_remove_container=True),
         FixtureCase("webm_opus", webm, "Webm", "Audio"),
         FixtureCase("matroska_opus", mkv, "Webm", "Audio"),
-        FixtureCase("jpeg_exif", jpg, "Jpeg", "Image", True, 0, True, True, False, "Lavc63.1.102", 24, 16),
+        FixtureCase("jpeg_exif", jpg, "Jpeg", "Image", True, 0, True, True, False, "JpegNote", 24, 16),
         FixtureCase("png_exif", png, "Png", "Image", True, 0, True, True, False, "", 24, 16),
         FixtureCase("webp_exif", webp, "Webp", "Image", True, 0, True, True, True, "", 24, 16, test_strip_gps=True),
         FixtureCase("tiff_pixels", tif, "Tiff", "Image", False, 0, True, True, True, "", 4, 4, strip_keeps_exif_header=True),
@@ -425,6 +426,10 @@ def _verify_audio_tags(c: FixtureCase, kv: dict[str, str], fp: dict[str, object]
     assert int(kv["cover_len"]) == c.expect_cover, (c.name, kv["cover_len"], c.expect_cover)
 
 
+def _has_ffprobe_gps(ft: dict[str, str]) -> bool:
+    return any(k.startswith(("gpsinfo/", "gps")) for k in ft)
+
+
 def _verify_image_read(c: FixtureCase, kv: dict[str, str], fp: dict[str, object], et: dict[str, object] | None) -> None:
     ft = fp["frame_tags"]
     assert isinstance(ft, dict)
@@ -435,7 +440,10 @@ def _verify_image_read(c: FixtureCase, kv: dict[str, str], fp: dict[str, object]
     if c.expect_width > 0:
         assert (int(kv["width"]), int(kv["height"])) == (c.expect_width, c.expect_height), (c.name, kv)
         assert (fp["width"], fp["height"]) == (c.expect_width, c.expect_height), (c.name, fp)
-    assert any(k.startswith("gpsinfo/") for k in ft) == c.expect_gps, (c.name, ft)
+    if not c.expect_gps:
+        assert not _has_ffprobe_gps(ft), (c.name, ft)
+    elif c.container in ("Jpeg", "Webp"):
+        assert _has_ffprobe_gps(ft), (c.name, ft)
     if c.ffprobe_checks_comment:
         tags = fp["tags"]
         assert isinstance(tags, dict) and tags.get("comment") == c.expect_comment, (c.name, tags)
@@ -491,7 +499,10 @@ def verify_case(
         assert sgkv["status"] == "Ok" and sgkv["has_gps"] == "false", (c.name, sgkv)
         assert sgkv["has_exif"] == "true" and sgkv["has_xmp"] == str(c.expect_xmp).lower(), (c.name, sgkv)
         sgft = sgfp["frame_tags"]
-        assert isinstance(sgft, dict) and not any(k.startswith("gpsinfo/") for k in sgft), (c.name, sgft)
+        assert isinstance(sgft, dict) and not _has_ffprobe_gps(sgft), (c.name, sgft)
+        if exiftool_exe:
+            sget = exiftool_inspect(exiftool_exe, sgp)
+            assert sget is not None and not any(k.startswith("GPS:") for k in sget), (c.name, sget)
         if c.expect_xmp:
             assert "xmp" in sgft, (c.name, sgft)
         ff(["-i", str(sgp), "-f", "null", "-"])
@@ -512,7 +523,7 @@ def verify_case(
     stags, sft = sfp["tags"], sfp["frame_tags"]
     assert isinstance(stags, dict) and isinstance(sft, dict)
     assert not any(stags.get(k) for k in ("title", "artist", "album", "comment"))
-    assert not any(k.startswith(("gpsinfo/", "exififd/")) for k in sft), (c.name, sft)
+    assert not _has_ffprobe_gps(sft) and not any(k.startswith("exififd/") for k in sft), (c.name, sft)
     if is_img:
         assert len(sfp["frames"]) >= 1, (c.name, sfp)
         if c.expect_width > 0:
