@@ -8,6 +8,12 @@ import std;
 import core.types;
 import core.encoding;
 import core.tag_bag;
+import image.exif;
+
+checkfree inline fn mp4_sub(src: const u8[:], start: i64, end: i64) -> const u8[:] {
+    guard start >= 0 && start <= end && end <= src.len else { return src[..0]; }
+    return src[start..end];
+}
 
 const MP4_BOX_HDR_SIZE:       i64 = 8;
 const MP4_LARGE_BOX_HDR_SIZE: i64 = 16;
@@ -40,6 +46,8 @@ const MP4_BOX_FREE: u32 = 0x66726565; // "free"
 const MP4_BOX_SKIP: u32 = 0x736B6970; // "skip"
 const MP4_BOX_WIDE: u32 = 0x77696465; // "wide"
 const MP4_BOX_MOOF: u32 = 0x6D6F6F66; // "moof"
+const MP4_BOX_TRAF: u32 = 0x74726166; // "traf"
+const MP4_BOX_TFHD: u32 = 0x74666864; // "tfhd"
 const MP4_BOX_SIDX: u32 = 0x73696478; // "sidx"
 const MP4_BOX_UUID: u32 = 0x75756964; // "uuid"
 
@@ -66,6 +74,9 @@ const MP4_BOX_IPRP: u32 = 0x69707270; // "iprp"
 const MP4_BOX_IPCO: u32 = 0x6970636F; // "ipco"
 const MP4_BOX_IPMA: u32 = 0x69706D61; // "ipma"
 const MP4_BOX_ISPE: u32 = 0x69737065; // "ispe"
+const MP4_BOX_IROT: u32 = 0x69726F74; // "irot"
+const MP4_BOX_IMIR: u32 = 0x696D6972; // "imir"
+const MP4_BOX_MIME: u32 = 0x6D696D65; // "mime"
 const MP4_BOX_IDAT: u32 = 0x69646174; // "idat"
 const MP4_BOX_EXIF: u32 = 0x45786966; // "Exif"
 
@@ -146,13 +157,17 @@ struct Mp4Box {
     has_uuid:      bool = false,
 }
 
-// Extracted HEIF / AVIF dimensions and TIFF EXIF slice location.
+// Extracted HEIF / AVIF dimensions, orientation, TIFF EXIF, and XMP slice locations.
 struct Mp4HeifInfo {
-    width:    u32  = 0,
-    height:   u32  = 0,
-    exif_off: i64  = 0,
-    exif_len: i64  = 0,
-    has_exif: bool = false,
+    width:       u32  = 0,
+    height:      u32  = 0,
+    orientation: u8   = 0,
+    exif_off:    i64  = 0,
+    exif_len:    i64  = 0,
+    xmp_off:     i64  = 0,
+    xmp_len:     i64  = 0,
+    has_exif:    bool = false,
+    has_xmp:     bool = false,
 }
 
 fn mp4_peek_box_header(
@@ -695,10 +710,11 @@ fn mp4_sniff_pic_mime(raw: const u8[:]) -> PictureMime {
 
 fn mp4_decode_data_text(src: const u8[:], dbox: Mp4Box, out: u8[..512]&) -> bool {
     out.clear();
-    guard dbox.end - dbox.payload_start >= 8 else { return false; }
-    let dtype_raw, _ = read_u32be(src, dbox.payload_start);
+    let payload = mp4_sub(src, dbox.payload_start, dbox.end);
+    guard payload.len >= 8 else { return false; }
+    let dtype_raw, _ = read_u32be(payload, 0);
     let dtype = dtype_raw & 0x00FFFFFF;
-    let val = src[dbox.payload_start + 8..dbox.end];
+    let val = payload[8..];
     if dtype == MP4_DTYPE_UTF16 {
         let _ = utf16_to_utf8(val, Utf16Endian.Big, Utf16Bom.Auto, out);
         return out.len > 0;
@@ -753,10 +769,10 @@ fn mp4_handle_freeform_item(src: const u8[:], item: Mp4Box, bag: TagBag&) {
         p = child.end;
         let plen = child.end - child.payload_start;
         if child.box_type == MP4_BOX_MEAN && plen > MP4_FULLBOX_HDR_SIZE {
-            mean_slice = trim_before_nul(src[child.payload_start + MP4_FULLBOX_HDR_SIZE..child.end]);
+            mean_slice = trim_before_nul(mp4_sub(src, child.payload_start + MP4_FULLBOX_HDR_SIZE, child.end));
             has_mean = true;
         } else if child.box_type == MP4_BOX_NAME && plen > MP4_FULLBOX_HDR_SIZE {
-            name_slice = trim_before_nul(src[child.payload_start + MP4_FULLBOX_HDR_SIZE..child.end]);
+            name_slice = trim_before_nul(mp4_sub(src, child.payload_start + MP4_FULLBOX_HDR_SIZE, child.end));
         } else if child.box_type == MP4_BOX_DATA && !has_val {
             has_val = mp4_decode_data_text(src, child, val_buf);
         }
@@ -783,7 +799,7 @@ fn mp4_handle_covr_data<B>(
     state:     Mp4IlstState&,
 ) {
     let val_off = dbox.payload_start + 8;
-    let val = src[val_off..dbox.end];
+    let val = mp4_sub(src, val_off, dbox.end);
     guard val.len > 0 else { return; }
     let mime = if dtype == MP4_DTYPE_JPEG {
         PictureMime.Jpeg
@@ -864,7 +880,7 @@ fn mp4_handle_ilst_pair(
     bag:      TagBag&,
     meta:     TagMeta&,
 ) {
-    let val = src[dbox.payload_start + 8..dbox.end];
+    let val = mp4_sub(src, dbox.payload_start + 8, dbox.end);
     var num:     u16       = 0;
     var tot:     u16       = 0;
     var txt_buf: u8[..512] = [];
@@ -904,7 +920,7 @@ fn mp4_handle_gnre_or_tmpo(
     meta:     TagMeta&,
     state:    Mp4IlstState&,
 ) {
-    let val = src[dbox.payload_start + 8..dbox.end];
+    let val = mp4_sub(src, dbox.payload_start + 8, dbox.end);
     if box_type == MP4_ATOM_GNRE {
         if dtype != MP4_DTYPE_UTF8 && val.len >= 2 {
             let idx, _ = read_u16be(val, 0);
@@ -1190,7 +1206,7 @@ fn mp4_probe_tags<B>(
                 range_req = RangeReq { offset: pos, length: box.box_size, valid: true };
                 return Status.NeedRange;
             }
-            let mst = mp4_read_moov(head[pos..pos + box.box_size], bag, meta, cover_out);
+            let mst = mp4_read_moov(mp4_sub(head, pos, pos + box.box_size), bag, meta, cover_out);
             guard mst.ok() else { return mst; }
             committed = true;
             return Status.Ok;
@@ -1263,52 +1279,114 @@ fn mp4_read_nbytes_u64(src: const u8[:], pos: i64&, sz: i64) -> u64, bool {
     return 0, false;
 }
 
-fn mp4_heif_parse_iinf(src: const u8[:], iinf: Mp4Box) -> u32, bool {
-    let ps = iinf.payload_start;
-    let plen = iinf.end - ps;
-    guard plen >= MP4_FULLBOX_HDR_SIZE + 2 else { return 0, false; }
-    let ver = src[ps];
-    var p = ps + MP4_FULLBOX_HDR_SIZE;
+const MP4_MAX_HEIF_META_IDS: i64 = 4;
+const MP4_MAX_ILOC_EXTENTS:  i64 = 16;
+const MP4_HEIF_SCRATCH_CAP:  i64 = 16384;
+
+const MP4_ORIENT_CCW90: u8[8] = [8, 5, 6, 7, 4, 1, 2, 3];
+const MP4_ORIENT_FLIPH: u8[8] = [2, 1, 4, 3, 6, 5, 8, 7];
+const MP4_ORIENT_FLIPV: u8[8] = [4, 3, 2, 1, 8, 7, 6, 5];
+
+struct Mp4HeifItemIds {
+    exif_ids: u32[..4] = [],
+    xmp_ids:  u32[..4] = [],
+}
+
+fn mp4_infe_is_xmp(rest: const u8[:]) -> bool {
+    for i in rest.len {
+        if rest[i] == 0 {
+            let ctype = trim_before_nul(rest[i + 1..]);
+            return ascii_ieq(ctype, "application/rdf+xml")
+                || (ctype.len >= 20 && ascii_ieq(ctype[..20], "application/rdf+xml;"));
+        }
+    }
+    return ascii_ieq(rest, "application/rdf+xml");
+}
+
+fn mp4_heif_parse_iinf(src: const u8[:], iinf: Mp4Box) -> Mp4HeifItemIds {
+    var ids = Mp4HeifItemIds { .. };
+    let ipay = mp4_sub(src, iinf.payload_start, iinf.end);
+    guard ipay.len >= MP4_FULLBOX_HDR_SIZE + 2 else { return ids; }
+    let ver = ipay[0];
+    var p:     i64 = MP4_FULLBOX_HDR_SIZE;
     var count: i64 = 0;
     if ver == 0 {
-        let c16, _ = read_u16be(src, p);
+        let c16, _ = read_u16be(ipay, p);
         count = c16;
         p += 2;
     } else {
-        guard plen >= MP4_FULLBOX_HDR_SIZE + 4 else { return 0, false; }
-        let c32, _ = read_u32be(src, p);
+        guard ipay.len >= MP4_FULLBOX_HDR_SIZE + 4 else { return ids; }
+        let c32, _ = read_u32be(ipay, p);
         count = c32;
         p += 4;
     }
     for _ in count {
-        guard p < iinf.end else { break; }
-        let infe, st = mp4_next_box(src, p, iinf.end, Mp4BoundsMode.Nested);
+        guard p < ipay.len else { break; }
+        let infe, st = mp4_next_box(ipay, p, ipay.len, Mp4BoundsMode.Nested);
         guard st.ok() else { break; }
         p = infe.end;
         guard infe.box_type == MP4_BOX_INFE else { continue; }
-        let ilen = infe.end - infe.payload_start;
-        guard ilen >= MP4_FULLBOX_HDR_SIZE + 6 else { continue; }
-        let iver = src[infe.payload_start];
-        if iver == 2 && ilen >= 12 {
-            let iid, _ = read_u16be(src, infe.payload_start + 4);
-            let itype, _ = read_u32be(src, infe.payload_start + 8);
-            if itype == MP4_BOX_EXIF {
-                return iid, true;
+        let epay = mp4_sub(ipay, infe.payload_start, infe.end);
+        guard epay.len >= MP4_FULLBOX_HDR_SIZE + 6 else { continue; }
+        let iver = epay[0];
+        var iid:      u32 = 0;
+        var itype:    u32 = 0;
+        var rest_off: i64 = 0;
+        if iver == 2 && epay.len >= 12 {
+            let id16, _ = read_u16be(epay, 4);
+            iid = id16;
+            let t32, _ = read_u32be(epay, 8);
+            itype = t32;
+            rest_off = 12;
+        } else if iver == 3 && epay.len >= 14 {
+            let id32, _ = read_u32be(epay, 4);
+            iid = id32;
+            let t32, _ = read_u32be(epay, 10);
+            itype = t32;
+            rest_off = 14;
+        } else {
+            continue;
+        }
+        if itype == MP4_BOX_EXIF {
+            if ids.exif_ids.len < MP4_MAX_HEIF_META_IDS {
+                ids.exif_ids.push(iid);
             }
-        } else if iver == 3 && ilen >= 14 {
-            let iid, _ = read_u32be(src, infe.payload_start + 4);
-            let itype, _ = read_u32be(src, infe.payload_start + 10);
-            if itype == MP4_BOX_EXIF {
-                return iid, true;
+        } else if itype == MP4_BOX_MIME && rest_off <= epay.len {
+            if mp4_infe_is_xmp(epay[rest_off..]) && ids.xmp_ids.len < MP4_MAX_HEIF_META_IDS {
+                ids.xmp_ids.push(iid);
             }
         }
     }
-    return 0, false;
+    return ids;
 }
 
-struct Mp4IspeProp {
-    width:  u32 = 0,
-    height: u32 = 0,
+enum Mp4PropKind {
+    Other,
+    Ispe,
+    Irot,
+    Imir,
+}
+
+struct Mp4HeifProp {
+    kind:   Mp4PropKind = Mp4PropKind.Other,
+    width:  u32         = 0,
+    height: u32         = 0,
+    param:  u8          = 0,
+}
+
+checkfree fn mp4_apply_irot(cur: u8, angle: u8) -> u8 {
+    var o = cur;
+    for _ in (angle & 0x03) as i64 {
+        guard o >= 1 && o <= 8 else { return o; }
+        o = MP4_ORIENT_CCW90[(o - 1) as i64];
+    }
+    return o;
+}
+
+checkfree fn mp4_apply_imir(cur: u8, axis: u8) -> u8 {
+    guard cur >= 1 && cur <= 8 else { return cur; }
+    let idx = (cur - 1) as i64;
+    return if (axis & 1) == 0 { MP4_ORIENT_FLIPH[idx] } else { MP4_ORIENT_FLIPV[idx] };
 }
 
 fn mp4_heif_parse_iprp(
@@ -1318,8 +1396,9 @@ fn mp4_heif_parse_iprp(
     has_primary: bool,
     width:       u32&,
     height:      u32&,
+    orientation: u8&,
 ) {
-    var props:   Mp4IspeProp[..64] = [];
+    var props:   Mp4HeifProp[..64] = [];
     var first_w: u32               = 0;
     var first_h: u32               = 0;
     var ipma_box = Mp4Box { .. };
@@ -1336,19 +1415,27 @@ fn mp4_heif_parse_iprp(
                 let prop, pst = mp4_next_box(src, cp, child.end, Mp4BoundsMode.Nested);
                 guard pst.ok() else { break; }
                 cp = prop.end;
-                var dims = Mp4IspeProp { .. };
-                if prop.box_type == MP4_BOX_ISPE && prop.end - prop.payload_start >= 12 {
-                    let iw, _ = read_u32be(src, prop.payload_start + 4);
-                    let ih, _ = read_u32be(src, prop.payload_start + 8);
-                    dims.width = iw;
-                    dims.height = ih;
-                    if first_w == 0 && dims.width > 0 && dims.height > 0 {
-                        first_w = dims.width;
-                        first_h = dims.height;
+                let ppay = mp4_sub(src, prop.payload_start, prop.end);
+                var item_prop = Mp4HeifProp { .. };
+                if prop.box_type == MP4_BOX_ISPE && ppay.len >= 12 {
+                    let iw, _ = read_u32be(ppay, 4);
+                    let ih, _ = read_u32be(ppay, 8);
+                    item_prop.kind = Mp4PropKind.Ispe;
+                    item_prop.width = iw;
+                    item_prop.height = ih;
+                    if first_w == 0 && iw > 0 && ih > 0 {
+                        first_w = iw;
+                        first_h = ih;
                     }
+                } else if prop.box_type == MP4_BOX_IROT && ppay.len >= 1 {
+                    item_prop.kind = Mp4PropKind.Irot;
+                    item_prop.param = ppay[0] & 0x03;
+                } else if prop.box_type == MP4_BOX_IMIR && ppay.len >= 1 {
+                    item_prop.kind = Mp4PropKind.Imir;
+                    item_prop.param = ppay[0] & 0x01;
                 }
                 if props.len < props.cap {
-                    props.push(dims);
+                    props.push(item_prop);
                 }
             }
         } else if child.box_type == MP4_BOX_IPMA {
@@ -1357,161 +1444,235 @@ fn mp4_heif_parse_iprp(
         }
     }
 
+    var cur_orient:    u8   = 1;
+    var has_transform: bool = false;
     if has_ipma && has_primary && props.len > 0 {
-        let ps = ipma_box.payload_start;
-        let plen = ipma_box.end - ps;
-        if plen >= 8 {
-            let ver = src[ps];
-            let flags = src[ps + 3];
-            let entries_u32, _ = read_u32be(src, ps + 4);
+        let mpay = mp4_sub(src, ipma_box.payload_start, ipma_box.end);
+        if mpay.len >= 8 {
+            let ver = mpay[0];
+            let flags = mpay[3];
+            let entries_u32, _ = read_u32be(mpay, 4);
             let entries: i64 = entries_u32;
-            var mp = ps + 8;
+            var mp: i64 = 8;
             for _ in entries {
                 var iid: u32 = 0;
                 var ac:  i64 = 0;
+                let mpos = mp;
                 if ver < 1 {
-                    guard mp + 3 <= ipma_box.end else { break; }
-                    let id16, _ = read_u16be(src, mp);
+                    let hdr = mp4_sub(mpay, mpos, mpos + 3);
+                    guard hdr.len == 3 else { break; }
+                    let id16, _ = read_u16be(hdr, 0);
                     iid = id16;
-                    ac = src[mp + 2];
-                    mp += 3;
+                    ac = hdr[2];
+                    mp = mpos + 3;
                 } else {
-                    guard mp + 5 <= ipma_box.end else { break; }
-                    let id32, _ = read_u32be(src, mp);
+                    let hdr = mp4_sub(mpay, mpos, mpos + 5);
+                    guard hdr.len == 5 else { break; }
+                    let id32, _ = read_u32be(hdr, 0);
                     iid = id32;
-                    ac = src[mp + 4];
-                    mp += 5;
+                    ac = hdr[4];
+                    mp = mpos + 5;
                 }
                 for _ in ac {
                     var pidx: i64 = 0;
                     if (flags & 1) != 0 {
-                        guard mp + 2 <= ipma_box.end else { break; }
-                        let raw16, _ = read_u16be(src, mp);
+                        guard mp >= 0 && mp + 2 <= mpay.len else { break; }
+                        let raw16, _ = read_u16be(mpay, mp);
                         pidx = raw16 & 0x7FFF;
                         mp += 2;
                     } else {
-                        guard mp < ipma_box.end else { break; }
-                        pidx = src[mp] & 0x7F;
+                        guard mp >= 0 && mp < mpay.len else { break; }
+                        pidx = mpay[mp] & 0x7F;
                         mp += 1;
                     }
                     if iid == primary_id && pidx >= 1 && pidx <= props.len {
                         let d = props[pidx - 1];
-                        if d.width > 0 && d.height > 0 {
+                        if d.kind == Mp4PropKind.Ispe && d.width > 0 && d.height > 0 && width == 0 {
                             width = d.width;
                             height = d.height;
-                            return;
+                        } else if d.kind == Mp4PropKind.Irot {
+                            cur_orient = mp4_apply_irot(cur_orient, d.param);
+                            has_transform = true;
+                        } else if d.kind == Mp4PropKind.Imir {
+                            cur_orient = mp4_apply_imir(cur_orient, d.param);
+                            has_transform = true;
                         }
                     }
                 }
             }
         }
     }
-    if first_w > 0 && first_h > 0 {
+    if width == 0 && first_w > 0 && first_h > 0 {
         width = first_w;
         height = first_h;
     }
+    if has_transform {
+        orientation = cur_orient;
+    }
 }
 
-fn mp4_heif_parse_iloc(
+struct Mp4IlocExtent {
+    file_off:      i64 = 0,
+    len:           i64 = 0,
+    len_field_off: i64 = 0,
+    len_sz:        i64 = 0,
+}
+
+struct Mp4IlocLoc {
+    extents:       Mp4IlocExtent[..16] = [],
+    total_len:     i64                 = 0,
+    is_contiguous: bool                = true,
+    found:         bool                = false,
+}
+
+fn mp4_heif_parse_iloc_loc(
     src:        const u8[:],
     iloc:       Mp4Box,
     target_id:  u32,
     idat_start: i64,
     has_idat:   bool,
-) -> i64, i64, bool {
-    let ps = iloc.payload_start;
-    let plen = iloc.end - ps;
-    guard plen >= 8 else { return 0, 0, false; }
-    let ver = src[ps];
-    guard ver <= 2 else { return 0, 0, false; }
-    let off_sz:  i64 = (src[ps + 4] >> 4) & 0x0F;
-    let len_sz:  i64 = src[ps + 4] & 0x0F;
-    let base_sz: i64 = (src[ps + 5] >> 4) & 0x0F;
-    let idx_sz:  i64 = if ver == 1 || ver == 2 { src[ps + 5] & 0x0F } else { 0 };
+) -> Mp4IlocLoc, bool {
+    var loc = Mp4IlocLoc { .. };
+    let ipay = mp4_sub(src, iloc.payload_start, iloc.end);
+    guard ipay.len >= 8 else { return loc, false; }
+    let ver = ipay[0];
+    guard ver <= 2 else { return loc, false; }
+    let off_sz:  i64 = (ipay[4] >> 4) & 0x0F;
+    let len_sz:  i64 = ipay[4] & 0x0F;
+    let base_sz: i64 = (ipay[5] >> 4) & 0x0F;
+    let idx_sz:  i64 = if ver == 1 || ver == 2 { ipay[5] & 0x0F } else { 0 };
     guard (off_sz == 0 || off_sz == 4 || off_sz == 8)
         && (len_sz == 0 || len_sz == 4 || len_sz == 8)
         && (base_sz == 0 || base_sz == 4 || base_sz == 8)
         && (idx_sz == 0 || idx_sz == 4 || idx_sz == 8) else {
-        return 0, 0, false;
+        return loc, false;
     }
 
-    var p = ps + 6;
+    var p:          i64 = 6;
     var item_count: i64 = 0;
     if ver < 2 {
-        let c16, ok = read_u16be(src, p);
-        guard ok else { return 0, 0, false; }
+        let c16, ok = read_u16be(ipay, p);
+        guard ok else { return loc, false; }
         item_count = c16;
         p += 2;
     } else {
-        let c32, ok = read_u32be(src, p);
-        guard ok else { return 0, 0, false; }
+        let c32, ok = read_u32be(ipay, p);
+        guard ok else { return loc, false; }
         item_count = c32;
         p += 4;
     }
 
     for _ in item_count {
-        guard p < iloc.end else { break; }
+        guard p < ipay.len else { break; }
         var iid: u32 = 0;
         if ver < 2 {
-            let id16, ok = read_u16be(src, p);
-            guard ok else { return 0, 0, false; }
+            let id16, ok = read_u16be(ipay, p);
+            guard ok else { return loc, false; }
             iid = id16;
             p += 2;
         } else {
-            let id32, ok = read_u32be(src, p);
-            guard ok else { return 0, 0, false; }
+            let id32, ok = read_u32be(ipay, p);
+            guard ok else { return loc, false; }
             iid = id32;
             p += 4;
         }
         var cm: u16 = 0;
         if ver == 1 || ver == 2 {
-            let cm_raw, ok = read_u16be(src, p);
-            guard ok else { return 0, 0, false; }
+            let cm_raw, ok = read_u16be(ipay, p);
+            guard ok else { return loc, false; }
             cm = cm_raw & 0x0F;
             p += 2;
         }
-        guard p + 2 <= iloc.end else { return 0, 0, false; }
+        guard p + 2 <= ipay.len else { return loc, false; }
         p += 2; // data_reference_index
-        let base_off, ok_b = mp4_read_nbytes_u64(src, p, base_sz);
-        guard ok_b else { return 0, 0, false; }
-        let ext_cnt_u16, ok_e = read_u16be(src, p);
-        guard ok_e else { return 0, 0, false; }
+        let base_off, ok_b = mp4_read_nbytes_u64(ipay, p, base_sz);
+        guard ok_b else { return loc, false; }
+        let ext_cnt_u16, ok_e = read_u16be(ipay, p);
+        guard ok_e else { return loc, false; }
         let ext_cnt: i64 = ext_cnt_u16;
         p += 2;
 
-        for ext_i in ext_cnt {
-            let _, ok_i = mp4_read_nbytes_u64(src, p, idx_sz);
-            guard ok_i else { return 0, 0, false; }
-            let ext_off, ok_o = mp4_read_nbytes_u64(src, p, off_sz);
-            guard ok_o else { return 0, 0, false; }
-            let ext_len, ok_l = mp4_read_nbytes_u64(src, p, len_sz);
-            guard ok_l else { return 0, 0, false; }
-            if iid == target_id && ext_i == 0 {
+        if iid == target_id && ext_cnt > MP4_MAX_ILOC_EXTENTS {
+            return loc, false;
+        }
+
+        for _ in ext_cnt {
+            let _, ok_i = mp4_read_nbytes_u64(ipay, p, idx_sz);
+            guard ok_i else { return loc, false; }
+            let ext_off, ok_o = mp4_read_nbytes_u64(ipay, p, off_sz);
+            guard ok_o else { return loc, false; }
+            let len_field_rel = p;
+            let ext_len, ok_l = mp4_read_nbytes_u64(ipay, p, len_sz);
+            guard ok_l else { return loc, false; }
+            if iid == target_id {
                 guard base_off <= MP4_MAX_I64_U64 && ext_off <= MP4_MAX_I64_U64 && ext_len <= MP4_MAX_I64_U64 else {
-                    return 0, 0, false;
+                    return loc, false;
                 }
                 let bo = base_off as! i64;
                 let eo = ext_off as! i64;
-                guard bo <= src.len && eo <= src.len - bo else { return 0, 0, false; }
+                guard bo <= src.len && eo <= src.len - bo else { return loc, false; }
                 var total_off = bo + eo;
                 if cm == 1 {
-                    guard has_idat && idat_start <= src.len - total_off else { return 0, 0, false; }
+                    guard has_idat && idat_start <= src.len - total_off else { return loc, false; }
                     total_off += idat_start;
                 } else if cm != 0 {
-                    return 0, 0, false;
+                    return loc, false;
                 }
                 let elen = ext_len as! i64;
                 guard total_off <= src.len && elen <= src.len - total_off else {
-                    return 0, 0, false;
+                    return loc, false;
                 }
-                return total_off, elen, true;
+                guard elen <= (MP4_MAX_I64_U64 as! i64) - loc.total_len else { return loc, false; }
+                if loc.extents.len > 0 {
+                    let prev = loc.extents[loc.extents.len - 1];
+                    if total_off != prev.file_off + prev.len {
+                        loc.is_contiguous = false;
+                    }
+                }
+                loc.extents.push(Mp4IlocExtent {
+                    file_off:      total_off,
+                    len:           elen,
+                    len_field_off: iloc.payload_start + len_field_rel,
+                    len_sz:        len_sz,
+                });
+                loc.total_len += elen;
+                loc.found = true;
+            }
+        }
+        if iid == target_id {
+            return loc, loc.found;
+        }
+    }
+    return loc, false;
+}
+
+fn mp4_heif_copy_loc<B>(src: const u8[:], loc: const Mp4IlocLoc&, out: B&) -> bool {
+    out.resize(0);
+    guard loc.total_len <= out.cap else { return false; }
+    for i in loc.extents.len {
+        let ext = loc.extents[i];
+        guard mp4_append_sub(out, src, ext.file_off, ext.file_off + ext.len) else {
+            out.resize(0);
+            return false;
+        }
+    }
+    return true;
+}
+
+checkfree fn mp4_loc_has_nonzero(src: const u8[:], loc: const Mp4IlocLoc&) -> bool {
+    for i in loc.extents.len {
+        let ext = loc.extents[i];
+        let sub = mp4_sub(src, ext.file_off, ext.file_off + ext.len);
+        for b in sub {
+            if b != 0 {
+                return true;
             }
         }
     }
-    return 0, 0, false;
+    return false;
 }
 
-// Extracts HEIF / AVIF primary dimensions (`ispe`) and TIFF EXIF byte range (`exif_off`, `exif_len`).
+// Extracts HEIF / AVIF primary dimensions (`ispe`), `irot`/`imir` orientation, TIFF EXIF, and XMP byte spans.
 //
 // Example:
 //   let info, st = mp4_extract_heif_exif(heic_bytes);
@@ -1540,14 +1701,71 @@ fn mp4_extract_heif_exif(src: const u8[:]) -> Mp4HeifInfo, Status {
     return mp4_resolve_heif_meta(src, meta_box);
 }
 
+fn mp4_resolve_heif_exif_span(
+    src:  const u8[:],
+    loc:  const Mp4IlocLoc&,
+    info: Mp4HeifInfo&,
+) -> Status {
+    if loc.total_len == 0 {
+        return Status.Ok;
+    }
+    guard loc.total_len >= 4 else { return Status.CorruptedData; }
+
+    var scratch: u8[..16384] = [];
+    if !loc.is_contiguous || loc.extents.len == 0 {
+        guard mp4_heif_copy_loc(src, loc, scratch) else { return Status.UnsupportedFormat; }
+    }
+    let payload: const u8[:] = if loc.is_contiguous && loc.extents.len > 0 {
+        let e0 = loc.extents[0];
+        mp4_sub(src, e0.file_off, e0.file_off + loc.total_len)
+    } else {
+        scratch[..]
+    };
+    guard payload.len >= 4 else { return Status.CorruptedData; }
+
+    let skip32, _ = read_u32be(payload, 0);
+    let skip: i64 = skip32;
+    guard skip <= payload.len - 4 else { return Status.CorruptedData; }
+    let tiff_rel = 4 + skip;
+    let tiff_len = payload.len - tiff_rel;
+    guard tiff_len >= 8 else { return Status.CorruptedData; }
+    let sig, _ = read_u32be(payload, tiff_rel);
+    guard sig == 0x4D4D002A || sig == 0x49492A00 else {
+        return Status.CorruptedData;
+    }
+
+    info.has_exif = true;
+    if loc.is_contiguous && loc.extents.len > 0 {
+        let tiff_off = loc.extents[0].file_off + tiff_rel;
+        guard tiff_off >= 0 && tiff_off + tiff_len <= src.len else { return Status.CorruptedData; }
+        info.exif_off = tiff_off;
+        info.exif_len = tiff_len;
+        return Status.Ok;
+    }
+
+    var cursor: i64 = 0;
+    for i in loc.extents.len {
+        let ext = loc.extents[i];
+        if tiff_rel >= cursor && tiff_rel < cursor + ext.len {
+            let in_ext = tiff_rel - cursor;
+            if tiff_len <= ext.len - in_ext {
+                info.exif_off = ext.file_off + in_ext;
+                info.exif_len = tiff_len;
+            }
+            break;
+        }
+        cursor += ext.len;
+    }
+    return Status.Ok;
+}
+
 fn mp4_resolve_heif_meta(src: const u8[:], meta_box: Mp4Box) -> Mp4HeifInfo, Status {
     var p, ok_chain = mp4_meta_children_start(src, meta_box);
     guard ok_chain else { return Mp4HeifInfo { .. }, Status.CorruptedData; }
 
     var has_primary = false;
     var primary_id: u32 = 0;
-    var has_exif_id = false;
-    var exif_id: u32 = 0;
+    var ids = Mp4HeifItemIds { .. };
     var has_iprp = false;
     var iprp_box = Mp4Box { .. };
     var has_iloc = false;
@@ -1560,20 +1778,20 @@ fn mp4_resolve_heif_meta(src: const u8[:], meta_box: Mp4Box) -> Mp4HeifInfo, Sta
         let child, st = mp4_next_box(src, p, meta_box.end, Mp4BoundsMode.Nested);
         guard st.ok() else { return Mp4HeifInfo { .. }, Status.CorruptedData; }
         p = child.end;
-        let clen = child.end - child.payload_start;
-        if child.box_type == MP4_BOX_PITM && clen >= 6 {
-            let ver = src[child.payload_start];
+        let cpay = mp4_sub(src, child.payload_start, child.end);
+        if child.box_type == MP4_BOX_PITM && cpay.len >= 6 {
+            let ver = cpay[0];
             if ver == 0 {
-                let id16, _ = read_u16be(src, child.payload_start + 4);
+                let id16, _ = read_u16be(cpay, 4);
                 primary_id = id16;
                 has_primary = true;
-            } else if clen >= 8 {
-                let id32, _ = read_u32be(src, child.payload_start + 4);
+            } else if cpay.len >= 8 {
+                let id32, _ = read_u32be(cpay, 4);
                 primary_id = id32;
                 has_primary = true;
             }
         } else if child.box_type == MP4_BOX_IINF {
-            exif_id, has_exif_id = mp4_heif_parse_iinf(src, child);
+            ids = mp4_heif_parse_iinf(src, child);
         } else if child.box_type == MP4_BOX_IPRP {
             has_iprp = true;
             iprp_box = child;
@@ -1583,37 +1801,226 @@ fn mp4_resolve_heif_meta(src: const u8[:], meta_box: Mp4Box) -> Mp4HeifInfo, Sta
         } else if child.box_type == MP4_BOX_IDAT {
             has_idat = true;
             idat_start = child.payload_start;
-        } else if child.box_type == MP4_BOX_ISPE && clen >= 12 && info.width == 0 {
-            let iw, _ = read_u32be(src, child.payload_start + 4);
-            let ih, _ = read_u32be(src, child.payload_start + 8);
+        } else if child.box_type == MP4_BOX_ISPE && cpay.len >= 12 && info.width == 0 {
+            let iw, _ = read_u32be(cpay, 4);
+            let ih, _ = read_u32be(cpay, 8);
             info.width = iw;
             info.height = ih;
         }
     }
 
     if has_iprp {
-        mp4_heif_parse_iprp(src, iprp_box, primary_id, has_primary, info.width, info.height);
+        mp4_heif_parse_iprp(src, iprp_box, primary_id, has_primary, info.width, info.height, info.orientation);
     }
-    if has_exif_id && has_iloc {
-        let raw_off, raw_len, ok_loc = mp4_heif_parse_iloc(src, iloc_box, exif_id, idat_start, has_idat);
-        guard ok_loc && raw_len >= 4 else { return Mp4HeifInfo { .. }, Status.CorruptedData; }
-        let skip32, _ = read_u32be(src, raw_off);
-        let skip: i64 = skip32;
-        guard skip <= raw_len - 4 else { return Mp4HeifInfo { .. }, Status.CorruptedData; }
-        let tiff_off = raw_off + 4 + skip;
-        let tiff_len = raw_len - 4 - skip;
-        guard tiff_len >= 8 && tiff_off >= 0 && tiff_off + tiff_len <= src.len else {
-            return Mp4HeifInfo { .. }, Status.CorruptedData;
+    if ids.exif_ids.len > 0 && has_iloc {
+        let loc, ok_loc = mp4_heif_parse_iloc_loc(src, iloc_box, ids.exif_ids[0], idat_start, has_idat);
+        guard ok_loc else { return Mp4HeifInfo { .. }, Status.CorruptedData; }
+        let est = mp4_resolve_heif_exif_span(src, loc, info);
+        guard est.ok() else { return Mp4HeifInfo { .. }, est; }
+    }
+    if ids.xmp_ids.len > 0 && has_iloc {
+        let xloc, ok_xloc = mp4_heif_parse_iloc_loc(src, iloc_box, ids.xmp_ids[0], idat_start, has_idat);
+        if ok_xloc && xloc.found && xloc.total_len > 0 && mp4_loc_has_nonzero(src, xloc) {
+            info.has_xmp = true;
+            if xloc.extents.len > 0 {
+                info.xmp_off = xloc.extents[0].file_off;
+                info.xmp_len = if xloc.is_contiguous { xloc.total_len } else { xloc.extents[0].len };
+            }
         }
-        let sig, _ = read_u32be(src, tiff_off);
-        guard sig == 0x4D4D002A || sig == 0x49492A00 else {
-            return Mp4HeifInfo { .. }, Status.CorruptedData;
-        }
-        info.exif_off = tiff_off;
-        info.exif_len = tiff_len;
-        info.has_exif = true;
     }
     return info, Status.Ok;
+}
+
+fn mp4_heif_zero_loc(dst: u8[:], loc: const Mp4IlocLoc&) {
+    for i in loc.extents.len {
+        let ext = loc.extents[i];
+        let foff = ext.file_off;
+        let end_off = foff + ext.len;
+        guard foff >= 0 && foff <= end_off && end_off <= dst.len else {
+            continue;
+        }
+        for &b in dst[foff..end_off] {
+            b = 0;
+        }
+    }
+}
+
+fn mp4_heif_patch_extent_len(dst: u8[:], ext: Mp4IlocExtent, new_len: i64) -> Status {
+    if ext.len_sz == 0 {
+        return if new_len == ext.len { Status.Ok } else { Status.UnsupportedFormat };
+    }
+    if ext.len_sz == 4 {
+        guard new_len >= 0 && new_len <= 0xFFFFFFFF else { return Status.UnsupportedFormat; }
+        guard patch_u32be(dst, ext.len_field_off, new_len as! u32) else { return Status.CorruptedData; }
+        return Status.Ok;
+    }
+    if ext.len_sz == 8 {
+        guard new_len >= 0 else { return Status.UnsupportedFormat; }
+        guard patch_u64be(dst, ext.len_field_off, new_len as! u64) else { return Status.CorruptedData; }
+        return Status.Ok;
+    }
+    return Status.CorruptedData;
+}
+
+fn mp4_heif_write_loc_bytes(dst: u8[:], loc: const Mp4IlocLoc&, data: const u8[:]) -> Status {
+    mp4_heif_zero_loc(dst, loc);
+    var src_pos: i64 = 0;
+    for i in loc.extents.len {
+        let ext = loc.extents[i];
+        let rem = data.len - src_pos;
+        let take = min(rem, ext.len);
+        if take > 0 {
+            let foff = ext.file_off;
+            let dst_end = foff + take;
+            let spos = src_pos;
+            let src_end = spos + take;
+            guard foff >= 0 && foff <= dst_end && dst_end <= dst.len else {
+                return Status.CorruptedData;
+            }
+            guard spos >= 0 && spos <= src_end && src_end <= data.len else {
+                return Status.CorruptedData;
+            }
+            dst[foff..dst_end].copy_from(data[spos..src_end]);
+            src_pos = src_end;
+        }
+        let pst = mp4_heif_patch_extent_len(dst, ext, take);
+        guard pst.ok() else { return pst; }
+    }
+    return if src_pos == data.len { Status.Ok } else { Status.UnsupportedFormat };
+}
+
+fn mp4_heif_strip_one_exif(
+    src:  const u8[:],
+    dst:  u8[:],
+    loc:  const Mp4IlocLoc&,
+    opts: WriteOpts,
+) -> Status {
+    if loc.total_len == 0 {
+        return Status.Ok;
+    }
+    guard loc.total_len >= 4 else { return Status.CorruptedData; }
+
+    var raw_scratch: u8[..16384] = [];
+    if !loc.is_contiguous || loc.extents.len == 0 {
+        guard mp4_heif_copy_loc(src, loc, raw_scratch) else { return Status.UnsupportedFormat; }
+    }
+    let payload: const u8[:] = if loc.is_contiguous && loc.extents.len > 0 {
+        let e0 = loc.extents[0];
+        mp4_sub(src, e0.file_off, e0.file_off + loc.total_len)
+    } else {
+        raw_scratch[..]
+    };
+    guard payload.len >= 4 else { return Status.CorruptedData; }
+
+    let skip32, _ = read_u32be(payload, 0);
+    let skip: i64 = skip32;
+    guard skip <= payload.len - 4 else { return Status.CorruptedData; }
+    let tiff = payload[4 + skip..];
+
+    var clean_buf: u8[..16384] = [];
+    let _ = write_u32be(clean_buf, 0);
+    let est = exif_strip_tiff(tiff, opts, clean_buf);
+    guard est.ok() else { return est; }
+
+    if clean_buf.len == 4 {
+        mp4_heif_zero_loc(dst, loc);
+        for i in loc.extents.len {
+            let pst = mp4_heif_patch_extent_len(dst, loc.extents[i], 0);
+            guard pst.ok() else { return pst; }
+        }
+        return Status.Ok;
+    }
+
+    guard clean_buf.len <= loc.total_len else { return Status.UnsupportedFormat; }
+    return mp4_heif_write_loc_bytes(dst, loc, clean_buf[..]);
+}
+
+// Sanitizes HEIF / AVIF EXIF and XMP metadata in place into `out` while preserving image `mdat`,
+// `ispe`, `irot`, and `colr` boxes bit-exact.
+//
+// Example:
+//   let st = mp4_strip_heif_privacy(heic_bytes, WriteOpts { strip_privacy: true, .. }, out);
+fn mp4_strip_heif_privacy<B>(src: const u8[:], opts: WriteOpts, out: B&) -> Status {
+    guard src.len >= MP4_BOX_HDR_SIZE else { return Status.InvalidFormat; }
+    var pos: i64 = 0;
+    var is_heif = false;
+    var has_meta = false;
+    var meta_box = Mp4Box { .. };
+    for _ in src.len / MP4_BOX_HDR_SIZE + 1 {
+        if pos >= src.len { break; }
+        let box, st = mp4_next_box(src, pos, src.len, Mp4BoundsMode.TopLevel);
+        guard st.ok() else {
+            return if pos == 0 && st == Status.CorruptedData { Status.InvalidFormat } else { st };
+        }
+        if box.box_type == MP4_BOX_FTYP {
+            is_heif = mp4_ftyp_has_heif(src, box);
+        } else if box.box_type == MP4_BOX_META {
+            has_meta = true;
+            meta_box = box;
+        }
+        pos = box.end;
+    }
+    guard is_heif && has_meta else { return Status.InvalidFormat; }
+
+    let base = out.len;
+    var committed = false;
+    defer if !committed {
+        out.resize(base);
+    }
+
+    guard mp4_append_sub(out, src, 0, src.len) else { return Status.BufferTooSmall; }
+    if !opts.strip_privacy && !opts.strip_gps_only {
+        committed = true;
+        return Status.Ok;
+    }
+
+    var p, ok_chain = mp4_meta_children_start(src, meta_box);
+    guard ok_chain else { return Status.CorruptedData; }
+    var ids = Mp4HeifItemIds { .. };
+    var has_iloc = false;
+    var iloc_box = Mp4Box { .. };
+    var has_idat = false;
+    var idat_start: i64 = 0;
+    while p < meta_box.end {
+        let child, st = mp4_next_box(src, p, meta_box.end, Mp4BoundsMode.Nested);
+        guard st.ok() else { return Status.CorruptedData; }
+        p = child.end;
+        if child.box_type == MP4_BOX_IINF {
+            ids = mp4_heif_parse_iinf(src, child);
+        } else if child.box_type == MP4_BOX_ILOC {
+            has_iloc = true;
+            iloc_box = child;
+        } else if child.box_type == MP4_BOX_IDAT {
+            has_idat = true;
+            idat_start = child.payload_start;
+        }
+    }
+
+    let end = out.len;
+    guard base >= 0 && base <= end && end - base == src.len else {
+        return Status.CorruptedData;
+    }
+    var dst = out[base..end];
+
+    if has_iloc {
+        for i in ids.exif_ids.len {
+            let loc, ok_loc = mp4_heif_parse_iloc_loc(src, iloc_box, ids.exif_ids[i], idat_start, has_idat);
+            guard ok_loc else { return Status.CorruptedData; }
+            let est = mp4_heif_strip_one_exif(src, dst, loc, opts);
+            guard est.ok() else { return est; }
+        }
+        if opts.strip_privacy {
+            for i in ids.xmp_ids.len {
+                let xloc, ok_xloc = mp4_heif_parse_iloc_loc(src, iloc_box, ids.xmp_ids[i], idat_start, has_idat);
+                if ok_xloc && xloc.found {
+                    mp4_heif_zero_loc(dst, xloc);
+                }
+            }
+        }
+    }
+
+    committed = true;
+    return Status.Ok;
 }
 
 fn mp4_bag_pick(
@@ -1970,6 +2377,71 @@ fn mp4_patch_stco_co64_box(
     return Status.Ok;
 }
 
+fn mp4_patch_tfhd_box(
+    buf:          u8[:],
+    tfhd:         Mp4Box,
+    old_moov_end: i64,
+    delta:        i64,
+) -> Status {
+    let plen = tfhd.end - tfhd.payload_start;
+    guard plen >= 8 && tfhd.payload_start >= 0 && tfhd.end <= buf.len else {
+        return Status.CorruptedData;
+    }
+    let ver_flags, _ = read_u32be(buf, tfhd.payload_start);
+    if (ver_flags & 1) == 0 {
+        return Status.Ok;
+    }
+    guard plen >= 16 else { return Status.CorruptedData; }
+    let off = tfhd.payload_start + 8;
+    let v, _ = read_u64be(buf, off);
+    if v <= MP4_MAX_I64_U64 && (v as! i64) >= old_moov_end {
+        if delta >= 0 {
+            let add = delta as! u64;
+            guard v <= 0xFFFF_FFFF_FFFF_FFFF - add else { return Status.UnsupportedFormat; }
+            let _ = patch_u64be(buf, off, v + add);
+        } else {
+            let sub = (-delta) as! u64;
+            guard v >= sub else { return Status.UnsupportedFormat; }
+            let _ = patch_u64be(buf, off, v - sub);
+        }
+    }
+    return Status.Ok;
+}
+
+fn mp4_patch_moof_offsets(
+    buf:          u8[:],
+    scan_start:   i64,
+    scan_end:     i64,
+    old_moov_end: i64,
+    delta:        i64,
+) -> Status {
+    var pos = scan_start;
+    while pos < scan_end {
+        let box, st = mp4_next_box(buf, pos, scan_end, Mp4BoundsMode.Nested);
+        guard st.ok() else { return st; }
+        pos = box.end;
+        guard box.box_type == MP4_BOX_MOOF else { continue; }
+        var tp = box.payload_start;
+        while tp < box.end {
+            let traf, tst = mp4_next_box(buf, tp, box.end, Mp4BoundsMode.Nested);
+            guard tst.ok() else { return tst; }
+            tp = traf.end;
+            guard traf.box_type == MP4_BOX_TRAF else { continue; }
+            var fp = traf.payload_start;
+            while fp < traf.end {
+                let child, fst = mp4_next_box(buf, fp, traf.end, Mp4BoundsMode.Nested);
+                guard fst.ok() else { return fst; }
+                fp = child.end;
+                if child.box_type == MP4_BOX_TFHD {
+                    let pst = mp4_patch_tfhd_box(buf, child, old_moov_end, delta);
+                    guard pst.ok() else { return pst; }
+                }
+            }
+        }
+    }
+    return Status.Ok;
+}
+
 fn mp4_patch_moov_offsets(
     buf:          u8[:],
     moov_start:   i64,
@@ -2119,9 +2591,7 @@ fn mp4_rewrite_udta_box<B>(
             if c.box_type == MP4_BOX_META || c.box_type == MP4_BOX_FREE || c.box_type == MP4_BOX_SKIP {
                 continue;
             }
-            let clen = c.end - c.offset;
-            guard clen <= out.cap - out.len else { return false; }
-            out.append(src[c.offset..c.end]);
+            guard mp4_append_sub(out, src, c.offset, c.end) else { return false; }
         }
     }
     guard mp4_write_meta_box(bag, meta, cover_mime, cover_bytes, opts, ilst_sz, 0, out) else {
@@ -2133,10 +2603,12 @@ fn mp4_rewrite_udta_box<B>(
     return true;
 }
 
-fn mp4_append_slice<B>(dst: B&, src: const u8[:]) -> bool {
-    guard src.len <= dst.cap - dst.len else { return false; }
-    if src.len > 0 {
-        dst.append(src);
+fn mp4_append_sub<B>(dst: B&, src: const u8[:], start: i64, end: i64) -> bool {
+    guard start >= 0 && start <= end && end <= src.len else { return false; }
+    let sub = src[start..end];
+    guard sub.len <= dst.cap - dst.len else { return false; }
+    if sub.len > 0 {
+        dst.append(sub);
     }
     return true;
 }
@@ -2198,7 +2670,7 @@ fn mp4_rewrite_tags<B>(
             let slack = (s_end - s_off) - need;
             let hdlr_pad = if slack < 8 { slack } else { 0 };
             let free_sz = if slack >= 8 { slack } else { 0 };
-            guard mp4_append_slice(out, src[..s_off]) else { return Status.BufferTooSmall; }
+            guard mp4_append_sub(out, src, 0, s_off) else { return Status.BufferTooSmall; }
             if wrap_udta {
                 guard 8 <= out.cap - out.len else { return Status.BufferTooSmall; }
                 let _ = write_u32be(out, (8 + base_meta_sz + hdlr_pad) as! u32);
@@ -2208,13 +2680,13 @@ fn mp4_rewrite_tags<B>(
                 return Status.BufferTooSmall;
             }
             guard mp4_emit_free_box(free_sz, out) else { return Status.BufferTooSmall; }
-            guard mp4_append_slice(out, src[s_end..]) else { return Status.BufferTooSmall; }
+            guard mp4_append_sub(out, src, s_end, src.len) else { return Status.BufferTooSmall; }
             committed = true;
             return Status.Ok;
         }
     }
 
-    guard mp4_append_slice(out, src[..moov_box.offset]) else { return Status.BufferTooSmall; }
+    guard mp4_append_sub(out, src, 0, moov_box.offset) else { return Status.BufferTooSmall; }
     let new_moov_out = out.len;
     guard 8 <= out.cap - out.len else { return Status.BufferTooSmall; }
     let _ = write_u32be(out, 0);
@@ -2239,7 +2711,7 @@ fn mp4_rewrite_tags<B>(
                 return Status.BufferTooSmall;
             }
         } else {
-            guard mp4_append_slice(out, src[child.offset..child.end]) else {
+            guard mp4_append_sub(out, src, child.offset, child.end) else {
                 return Status.BufferTooSmall;
             }
         }
@@ -2262,7 +2734,7 @@ fn mp4_rewrite_tags<B>(
         let rem_free = (after_free.end - after_free.offset) - delta;
         if rem_free == 0 || rem_free >= 8 {
             guard mp4_emit_free_box(rem_free, out) else { return Status.BufferTooSmall; }
-            guard mp4_append_slice(out, src[after_free.end..]) else { return Status.BufferTooSmall; }
+            guard mp4_append_sub(out, src, after_free.end, src.len) else { return Status.BufferTooSmall; }
             committed = true;
             return Status.Ok;
         }
@@ -2272,7 +2744,12 @@ fn mp4_rewrite_tags<B>(
         let pst = mp4_patch_moov_offsets(out[..], new_moov_out, out.len, moov_box.end, delta);
         guard pst.ok() else { return pst; }
     }
-    guard mp4_append_slice(out, src[moov_box.end..]) else { return Status.BufferTooSmall; }
+    let tail_out_start = out.len;
+    guard mp4_append_sub(out, src, moov_box.end, src.len) else { return Status.BufferTooSmall; }
+    if delta != 0 {
+        let mst = mp4_patch_moof_offsets(out[..], tail_out_start, out.len, moov_box.end, delta);
+        guard mst.ok() else { return mst; }
+    }
     committed = true;
     return Status.Ok;
 }

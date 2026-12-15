@@ -227,7 +227,7 @@ fn test_id3v2_v23_encodings_ext_unsync() {
     var trsn: u8[..32] = [3];
     trsn.append("Röyksopp");
     append_v2_frame(b23, 3, "TRSN", trsn[..]);
-    // USLT skipped cleanly
+    // USLT extracted cleanly as LYRICS and USLT
     var uslt: u8[..32] = [3, 'e', 'n', 'g', 0];
     uslt.append("Lyrics body");
     append_v2_frame(b23, 3, "USLT", uslt[..]);
@@ -278,6 +278,10 @@ fn test_id3v2_v23_encodings_ext_unsync() {
     assert(meta.album_slice() == "Кино");
     assert(meta.genre_slice() == "Радио");
     assert(meta.station_slice() == "Röyksopp");
+    let lyr23, ok_lyr23 = bag.get_text("LYRICS");
+    let uslt23, ok_uslt23 = bag.get_text("USLT");
+    assert(ok_lyr23 && lyr23 == "Lyrics body");
+    assert(ok_uslt23 && uslt23 == "Lyrics body");
     assert(meta.has_picture && meta.picture_mime == etch::PictureMime.Jpeg && cov[..] == jpg[..]);
 }
 
@@ -484,11 +488,267 @@ fn test_id3v2_write_roundtrip() {
     assert(umeta.has_picture && ucov[..] == make_jpg()[..]);
 }
 
+fn make_zlib_stored<B>(raw: const u8[:], out: B&) {
+    // RFC 1950 CMF=0x78, FLG=0x01 + single BFINAL=1 stored DEFLATE block + Adler-32.
+    out.push(0x78);
+    out.push(0x01);
+    out.push(0x01);
+    let len_u16 = raw.len as! u16;
+    let nlen_u16 = len_u16 ^ 0xFFFF;
+    let _ = etch::write_u16le(out, len_u16);
+    let _ = etch::write_u16le(out, nlen_u16);
+    out.append(raw);
+    let _ = etch::write_u32be(out, etch::adler32(raw));
+}
+
+fn test_id3v2_compressed_txxx_multival_rewrite() {
+    // 1. Compressed v2.3 TIT2 + compressed v2.4 TXXX + bomb frame + multi-value NUL-separated v2.4 text.
+    var z_tit2: u8[..64] = [];
+    let raw_tit2: u8[10] = [3, 'Z', 'l', 'i', 'b', 'T', 'i', 't', 'l', 'e'];
+    make_zlib_stored(raw_tit2[..], z_tit2);
+
+    var f_tit2_v23: u8[..80] = [];
+    push_be32(f_tit2_v23, raw_tit2.len as! u32);
+    f_tit2_v23.append(z_tit2[..]);
+
+    var b23: u8[..256] = [];
+    append_v2_frame(b23, 3, "TIT2", f_tit2_v23[..], etch::ID3V23_COMPRESS);
+
+    // Bomb frame declaring > 16384 uncompressed bytes must be skipped without aborting tag.
+    var f_bomb_v23: u8[..32] = [];
+    push_be32(f_bomb_v23, 0x00100000);
+    f_bomb_v23.append(z_tit2[..]);
+    append_v2_frame(b23, 3, "TALB", f_bomb_v23[..], etch::ID3V23_COMPRESS);
+
+    var tag23: u8[..512] = [];
+    tag23.append("ID3");
+    tag23.push(3);
+    tag23.push(0);
+    tag23.push(0);
+    push_sync(tag23, b23.len as! u32);
+    tag23.append(b23[..]);
+
+    var bag23 = etch::TagBag { .. };
+    var meta23 = etch::TagMeta { .. };
+    var cov23: u8[..64] = [];
+    assert(etch::id3v2_read_into(tag23[..], bag23, meta23, cov23).ok());
+    assert(meta23.title_slice() == "ZlibTitle");
+    assert(meta23.album_len == 0);
+
+    // 2. ID3v2.4: compressed TXXX + multi-value TPE1 (UTF-8 & UTF-16LE) + REPLAYGAIN + USLT.
+    var raw_txxx: u8[..64] = [3];
+    raw_txxx.append("replaygain_track_gain");
+    raw_txxx.push(0);
+    raw_txxx.append("-6.50 dB");
+    var z_txxx: u8[..96] = [];
+    make_zlib_stored(raw_txxx[..], z_txxx);
+    var f_txxx_v24: u8[..128] = [];
+    push_sync(f_txxx_v24, raw_txxx.len as! u32);
+    f_txxx_v24.append(z_txxx[..]);
+
+    var b24: u8[..512] = [];
+    append_v2_frame(b24, 4, "TXXX", f_txxx_v24[..], etch::ID3V24_COMPRESS | etch::ID3V24_DATA_LEN);
+
+    var txxx_custom: u8[..64] = [3];
+    txxx_custom.append("CustomTag");
+    txxx_custom.push(0);
+    txxx_custom.append("CustomVal");
+    append_v2_frame(b24, 4, "TXXX", txxx_custom[..]);
+
+    var tpe1_mv: u8[..64] = [3];
+    tpe1_mv.append("Alice");
+    tpe1_mv.push(0);
+    tpe1_mv.append("Bob");
+    tpe1_mv.push(0);
+    tpe1_mv.append("Charlie");
+    append_v2_frame(b24, 4, "TPE1", tpe1_mv[..]);
+
+    let tcon_u16: u8[17] = [
+        1, 0xFF, 0xFE, 'S', 0, 'y', 0, 'n', 0, 't', 0, 'h', 0, 0, 0,
+        'P', 0,
+    ];
+    append_v2_frame(b24, 4, "TCON", tcon_u16[..]);
+
+    var uslt24: u8[..64] = [3, 'e', 'n', 'g', 0];
+    uslt24.append("Line one\nLine two");
+    append_v2_frame(b24, 4, "USLT", uslt24[..]);
+
+    var tag24: u8[..1024] = [];
+    tag24.append("ID3");
+    tag24.push(4);
+    tag24.push(0);
+    tag24.push(0);
+    push_sync(tag24, b24.len as! u32);
+    tag24.append(b24[..]);
+
+    var bag24 = etch::TagBag { .. };
+    var meta24 = etch::TagMeta { .. };
+    assert(etch::id3v2_read_into(tag24[..], bag24, meta24, cov23).ok());
+    assert(meta24.artist_slice() == "Alice");
+    assert(bag24.count_key("TPE1") == 3);
+    let a0, ok_a0 = bag24.get_text_nth("TPE1", 0);
+    let a1, ok_a1 = bag24.get_text_nth("TPE1", 1);
+    let a2, ok_a2 = bag24.get_text_nth("TPE1", 2);
+    assert(ok_a0 && a0 == "Alice" && ok_a1 && a1 == "Bob" && ok_a2 && a2 == "Charlie");
+    assert(bag24.count_key("TCON") == 2);
+    let g0, _ = bag24.get_text_nth("TCON", 0);
+    let g1, _ = bag24.get_text_nth("TCON", 1);
+    assert(g0 == "Synth" && g1 == "P");
+    let rg, ok_rg = bag24.get_text("REPLAYGAIN_TRACK_GAIN");
+    let rg_tx, ok_rg_tx = bag24.get_text("TXXX:REPLAYGAIN_TRACK_GAIN");
+    let cust, ok_cust = bag24.get_text("TXXX:CustomTag");
+    let lyr, ok_lyr = bag24.get_text("LYRICS");
+    assert(ok_rg && rg == "-6.50 dB");
+    assert(ok_rg_tx && rg_tx == "-6.50 dB");
+    assert(ok_cust && cust == "CustomVal");
+    assert(ok_lyr && lyr == "Line one\nLine two");
+
+    // Write roundtrip preserves multi-value TPE1, TXXX, REPLAYGAIN_*, and USLT without duplicating TXXX.
+    var wr_out: u8[..1024] = [];
+    assert(etch::id3v2_write_v24(bag24, meta24, "", etch::PictureMime.None, "", etch::WriteOpts { id3_padding: 0, .. }, wr_out).ok());
+    var rt_bag = etch::TagBag { .. };
+    var rt_meta = etch::TagMeta { .. };
+    assert(etch::id3v2_read_into(wr_out[..], rt_bag, rt_meta, cov23).ok());
+    assert(rt_bag.count_key("TPE1") == 3);
+    assert(rt_bag.count_key("REPLAYGAIN_TRACK_GAIN") == 1);
+    let rt_cust, ok_rt_cust = rt_bag.get_text("TXXX:CustomTag");
+    let rt_lyr, ok_rt_lyr = rt_bag.get_text("LYRICS");
+    assert(ok_rt_cust && rt_cust == "CustomVal");
+    assert(ok_rt_lyr && rt_lyr == "Line one\nLine two");
+
+    // 3. id3v2_rewrite_v24: preserves PRIV, POPM, RVA2, WXXX, compressed SYLT, and secondary APIC from v2.3!
+    var src_b23: u8[..1024] = [];
+    let old_tit: u8[9] = [3, 'O', 'l', 'd', 'T', 'i', 't', 'l', 'e'];
+    append_v2_frame(src_b23, 3, "TIT2", old_tit[..]);
+    let old_tyer: u8[5] = [0, '1', '9', '9', '9'];
+    append_v2_frame(src_b23, 3, "TYER", old_tyer[..]);
+    var priv_p: u8[..32] = [];
+    priv_p.append("com.example");
+    priv_p.push(0);
+    priv_p.append("SECRET");
+    append_v2_frame(src_b23, 3, "PRIV", priv_p[..]);
+    var popm_p: u8[..32] = [];
+    popm_p.append("user@test");
+    popm_p.push(0);
+    popm_p.push(255);
+    push_be32(popm_p, 42);
+    append_v2_frame(src_b23, 3, "POPM", popm_p[..]);
+    let rva2_p: u8[6] = ['m', 'a', 'i', 'n', 0, 1];
+    append_v2_frame(src_b23, 3, "RVA2", rva2_p[..]);
+    let wxxx_p: u8[16] = [0, 0, 'h', 't', 't', 'p', ':', '/', '/', 'a', '.', 'b', '/', 'x', 'y', 'z'];
+    append_v2_frame(src_b23, 3, "WXXX", wxxx_p[..]);
+
+    let raw_sylt: u8[10] = [0, 'e', 'n', 'g', 2, 1, 0, 'H', 'i', 0];
+    var z_sylt: u8[..64] = [];
+    make_zlib_stored(raw_sylt[..], z_sylt);
+    var f_sylt_v23: u8[..80] = [];
+    push_be32(f_sylt_v23, raw_sylt.len as! u32);
+    f_sylt_v23.append(z_sylt[..]);
+    append_v2_frame(src_b23, 3, "SYLT", f_sylt_v23[..], etch::ID3V23_COMPRESS);
+
+    let jpg = make_jpg();
+    var old_front: u8[..64] = [0];
+    old_front.append("image/jpeg");
+    old_front.push(0);
+    old_front.push(etch::PIC_FRONT_COVER);
+    old_front.push(0);
+    old_front.append(jpg[..]);
+    append_v2_frame(src_b23, 3, "APIC", old_front[..]);
+
+    let png = make_png();
+    var sec_back: u8[..64] = [0];
+    sec_back.append("image/png");
+    sec_back.push(0);
+    sec_back.push(etch::PIC_BACK_COVER);
+    sec_back.push(0);
+    sec_back.append(png[..]);
+    append_v2_frame(src_b23, 3, "APIC", sec_back[..]);
+    for _ in 32 { src_b23.push(0); }
+
+    var src_tag23: u8[..1200] = [];
+    src_tag23.append("ID3");
+    src_tag23.push(3);
+    src_tag23.push(0);
+    src_tag23.push(0);
+    push_sync(src_tag23, src_b23.len as! u32);
+    src_tag23.append(src_b23[..]);
+
+    var rw_meta = etch::TagMeta { .. };
+    rw_meta.set_title("Rewritten");
+    rw_meta.set_year("2026");
+    var rw_bag = etch::TagBag { .. };
+    assert(rw_bag.set_text("REPLAYGAIN_ALBUM_GAIN", "-7.20 dB"));
+    assert(rw_bag.set_text("LYRICS", "Rewrite lyrics"));
+
+    var rw_out: u8[..1536] = [];
+    let rw_opts = etch::WriteOpts { preserve_unknown: true, id3_padding: 8, .. };
+    assert(etch::id3v2_rewrite_v24(src_tag23[..], rw_bag, rw_meta, "", etch::PictureMime.Jpeg, jpg[..], rw_opts, rw_out).ok());
+
+    var chk_bag = etch::TagBag { .. };
+    var chk_meta = etch::TagMeta { .. };
+    var chk_cov: u8[..128] = [];
+    assert(etch::id3v2_read_into(rw_out[..], chk_bag, chk_meta, chk_cov).ok());
+    assert(chk_meta.title_slice() == "Rewritten" && chk_meta.year_slice() == "2026");
+    assert(chk_meta.has_picture && chk_meta.picture_mime == etch::PictureMime.Jpeg && chk_cov[..] == jpg[..]);
+    let chk_rg, ok_chk_rg = chk_bag.get_text("REPLAYGAIN_ALBUM_GAIN");
+    let chk_ly, ok_chk_ly = chk_bag.get_text("LYRICS");
+    assert(ok_chk_rg && chk_rg == "-7.20 dB");
+    assert(ok_chk_ly && chk_ly == "Rewrite lyrics");
+    let _, has_tyer = chk_bag.get_text("TYER");
+    assert(!has_tyer);
+
+    // Scan rewritten v2.4 frames directly to verify PRIV, POPM, RVA2, WXXX, decompressed SYLT, and back APIC.
+    let r_hdr, r_ok = etch::id3v2_parse_header(rw_out[..]);
+    assert(r_ok && r_hdr.major == 4);
+    var saw_priv = false;
+    var saw_popm = false;
+    var saw_rva2 = false;
+    var saw_wxxx = false;
+    var saw_sylt = false;
+    var front_apics: i64 = 0;
+    var back_apics:  i64 = 0;
+    var fpos:        i64 = 10;
+    let fend_lim = 10 + (r_hdr.payload_size as i64);
+    while fpos + 10 <= fend_lim && rw_out[fpos] != 0 {
+        let fid = rw_out[fpos..fpos + 4];
+        let fsz, ok_fsz = etch::synchsafe_decode_u32(rw_out[fpos + 4..fpos + 8]);
+        assert(ok_fsz);
+        assert(rw_out[fpos + 8] == 0 && rw_out[fpos + 9] == 0);
+        let fp = rw_out[fpos + 10..fpos + 10 + fsz];
+        if fid == "PRIV" { saw_priv = true; assert(fp == priv_p[..]); }
+        if fid == "POPM" { saw_popm = true; assert(fp == popm_p[..]); }
+        if fid == "RVA2" { saw_rva2 = true; assert(fp == rva2_p[..]); }
+        if fid == "WXXX" { saw_wxxx = true; assert(fp == wxxx_p[..]); }
+        if fid == "SYLT" { saw_sylt = true; assert(fp == raw_sylt[..]); }
+        if fid == "APIC" {
+            var idx: i64 = 1;
+            while idx < fp.len && fp[idx] != 0 { idx += 1; }
+            assert(idx + 1 < fp.len);
+            if fp[idx + 1] == etch::PIC_FRONT_COVER { front_apics += 1; }
+            if fp[idx + 1] == etch::PIC_BACK_COVER { back_apics += 1; }
+        }
+        fpos += 10 + (fsz as i64);
+    }
+    assert(saw_priv && saw_popm && saw_rva2 && saw_wxxx && saw_sylt);
+    assert(front_apics == 1 && back_apics == 1);
+
+    // strip_privacy drops unknown raw frames and secondary APIC.
+    var priv_out: u8[..1024] = [];
+    assert(etch::id3v2_rewrite_v24(src_tag23[..], rw_bag, rw_meta, "", etch::PictureMime.Jpeg, jpg[..], etch::WriteOpts { strip_privacy: true, id3_padding: 0, .. }, priv_out).ok());
+    assert(priv_out.len < rw_out.len);
+
+    // Overflow rollback on id3v2_rewrite_v24.
+    var tiny_rw: u8[..32] = ['X', 'Y'];
+    assert(etch::id3v2_rewrite_v24(src_tag23[..], rw_bag, rw_meta, "", etch::PictureMime.Jpeg, jpg[..], rw_opts, tiny_rw) == etch::Status.BufferTooSmall);
+    assert(tiny_rw[..] == "XY");
+}
+
 fn main() {
     test_id3v1();
     test_id3v2_header_and_v22();
     test_id3v2_v23_encodings_ext_unsync();
     test_id3v2_v24_unsync_fallback_overflow();
     test_id3v2_write_roundtrip();
+    test_id3v2_compressed_txxx_multival_rewrite();
     print("id3 tests ok\n");
 }

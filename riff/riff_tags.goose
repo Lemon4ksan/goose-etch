@@ -730,7 +730,12 @@ fn webp_strip_chunks<B>(
     guard insp_st.ok() else { return insp_st; }
     guard riff_decl_end >= RIFF_HEADER_LEN && riff_decl_end <= src.len else { return Status.CorruptedData; }
 
-    var vp8x_off: i64 = -1;
+    var vp8x_off:       i64  = -1;
+    var has_alph_chunk: bool = false;
+    var vp8l_has_alpha: bool = false;
+    var has_iccp_chunk: bool = false;
+    var has_xmp_chunk:  bool = false;
+    var has_anim_chunk: bool = false;
     var scan_pos = RIFF_HEADER_LEN;
     loop {
         guard scan_pos >= RIFF_HEADER_LEN && scan_pos < riff_decl_end else { break; }
@@ -745,6 +750,19 @@ fn webp_strip_chunks<B>(
         if cid == "VP8X" && vp8x_off < 0 {
             guard csz >= WEBP_VP8X_BODY_LEN else { return Status.CorruptedData; }
             vp8x_off = p_start;
+        } else if cid == "ALPH" {
+            has_alph_chunk = true;
+        } else if cid == "VP8L" && csz >= 5 && p_start <= riff_decl_end - 5 && src[p_start] == 0x2F {
+            let bits, _ = read_u32le(src, p_start + 1);
+            if ((bits >> 28) & 1) != 0 {
+                vp8l_has_alpha = true;
+            }
+        } else if cid == "ICCP" {
+            has_iccp_chunk = true;
+        } else if cid == "XMP " {
+            has_xmp_chunk = true;
+        } else if cid == "ANIM" {
+            has_anim_chunk = true;
         }
         let pad_byte = csz & 1;
         scan_pos = if csz + pad_byte <= riff_decl_end - p_start { p_start + csz + pad_byte } else { p_start + csz };
@@ -774,9 +792,13 @@ fn webp_strip_chunks<B>(
         }
         if xmp_mode == WebpXmpMode.Strip {
             flags &= ~WEBP_VP8X_XMP;
+        } else if has_xmp_chunk {
+            flags |= WEBP_VP8X_XMP;
         }
         if icc_mode == WebpIccMode.Strip {
             flags &= ~WEBP_VP8X_ICCP;
+        } else if has_iccp_chunk {
+            flags |= WEBP_VP8X_ICCP;
         }
         guard out.cap - out.len >= RIFF_CHUNK_HEADER_LEN + WEBP_VP8X_BODY_LEN else {
             return Status.BufferTooSmall;
@@ -795,9 +817,22 @@ fn webp_strip_chunks<B>(
         guard out.cap - out.len >= RIFF_CHUNK_HEADER_LEN + WEBP_VP8X_BODY_LEN else {
             return Status.BufferTooSmall;
         }
+        var up_flags: u32 = WEBP_VP8X_EXIF;
+        if has_iccp_chunk && icc_mode == WebpIccMode.Keep {
+            up_flags |= WEBP_VP8X_ICCP;
+        }
+        if has_xmp_chunk && xmp_mode == WebpXmpMode.Keep {
+            up_flags |= WEBP_VP8X_XMP;
+        }
+        if has_alph_chunk || vp8l_has_alpha {
+            up_flags |= WEBP_VP8X_ALPHA;
+        }
+        if has_anim_chunk {
+            up_flags |= WEBP_VP8X_ANIM;
+        }
         out.append("VP8X");
         let _ = write_u32le(out, WEBP_VP8X_BODY_LEN as! u32);
-        let _ = write_u32le(out, WEBP_VP8X_EXIF);
+        let _ = write_u32le(out, up_flags);
         let _ = riff_write_u24le(out, info.width - 1);
         let _ = riff_write_u24le(out, info.height - 1);
     }
@@ -844,4 +879,19 @@ fn webp_strip_chunks<B>(
     let _ = patch_u32le(out[..], start_len + 4, total_riff_sz as! u32);
     committed = true;
     return Status.Ok;
+}
+
+// Replaces or inserts an even-padded `EXIF` chunk into a RIFF/WEBP image (`VP8 `, `VP8L`, or `VP8X`).
+// Upgrades simple `VP8 ` / `VP8L` streams to extended `VP8X` preserving dimensions and `ALPHA`/`ICCP`/`XMP` flags,
+// or patches existing `VP8X` `EXIF` / `XMP` flags while rolling back `out` via `defer` on error.
+//
+// Example:
+//   let st = webp_write_exif(webp, tiff_exif, WebpXmpMode.Keep, out);
+fn webp_write_exif<B>(
+    src:        const u8[:],
+    exif_bytes: const u8[:],
+    xmp_mode:   WebpXmpMode,
+    out:        B&,
+) -> Status {
+    return webp_strip_chunks(src, exif_bytes, xmp_mode, WebpIccMode.Keep, out);
 }

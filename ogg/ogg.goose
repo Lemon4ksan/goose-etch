@@ -11,13 +11,14 @@ import core.encoding;
 import core.tag_bag;
 import flac.flac;
 
-const OGG_CAPTURE_PATTERN: const u8[:] = "OggS";
-const OGG_MIN_HEADER_LEN:  i64         = 27;
-const OGG_MAX_SEGMENTS:    i64         = 255;
-const OGG_FLAG_CONTINUED:  u8          = 0x01;
-const OGG_FLAG_BOS:        u8          = 0x02;
-const OGG_FLAG_EOS:        u8          = 0x04;
-const OGG_STREAM_VERSION:  u8          = 0;
+const OGG_CAPTURE_PATTERN:    const u8[:] = "OggS";
+const OGG_MIN_HEADER_LEN:     i64         = 27;
+const OGG_MAX_SEGMENTS:       i64         = 255;
+const OGG_FLAG_CONTINUED:     u8          = 0x01;
+const OGG_FLAG_BOS:           u8          = 0x02;
+const OGG_FLAG_EOS:           u8          = 0x04;
+const OGG_STREAM_VERSION:     u8          = 0;
+const OGG_UNFINISHED_GRANULE: u64         = 0xFFFFFFFFFFFFFFFF;
 
 const OGG_HEADER_VERSION_OFFSET:  i64   = 4;
 const OGG_HEADER_FLAGS_OFFSET:    i64   = 5;
@@ -129,10 +130,11 @@ fn ogg_find_capture(buf: const u8[:], start_pos: i64) -> i64 {
     guard rest.len >= OGG_CAPTURE_LEN else { return -1; }
     let count = rest.len - (OGG_CAPTURE_LEN - 1);
     for i in count {
-        if rest[i] == OGG_CAPTURE_PATTERN[0]
-            && rest[i + 1] == OGG_CAPTURE_PATTERN[1]
-            && rest[i + 2] == OGG_CAPTURE_PATTERN[2]
-            && rest[i + 3] == OGG_CAPTURE_PATTERN[3]
+        guard i + 3 < rest.len else { break; }
+        if rest[i] == 'O'
+            && rest[i + 1] == 'g'
+            && rest[i + 2] == 'g'
+            && rest[i + 3] == 'S'
         {
             return start_pos + i;
         }
@@ -172,7 +174,7 @@ fn ogg_next_page(buf: const u8[:], start_pos: i64) -> OggPage, OggPageStatus {
 
     let body_len = ogg_sum_lacing(rest[OGG_MIN_HEADER_LEN..header_len]);
     let total_len = header_len + body_len;
-    guard total_len <= rest.len else {
+    guard body_len >= 0 && total_len >= header_len && total_len <= rest.len else {
         return OggPage {
             offset:        p,
             header_len:    header_len,
@@ -316,6 +318,7 @@ struct OggPacketStream {
     chunk_end:      i64    = 0,
     page_body_pos:  i64    = 0,
     page_end:       i64    = 0,
+    page_granule:   u64    = 0,
     packet_ended:   bool   = false,
     need_cont_page: bool   = false,
     eof:            bool   = false,
@@ -328,7 +331,9 @@ enum OggPageCont {
 }
 
 fn pull_page_chunk(st: OggPacketStream&, src: const u8[:]) -> bool {
-    guard st.lacing_pos >= 0 && st.lacing_end >= st.lacing_pos && st.lacing_end <= src.len else {
+    let lpos = st.lacing_pos;
+    let lend = st.lacing_end;
+    guard lpos >= 0 && lend >= lpos && lend <= src.len else {
         st.err_status = Status.CorruptedData;
         st.eof = true;
         return false;
@@ -336,7 +341,7 @@ fn pull_page_chunk(st: OggPacketStream&, src: const u8[:]) -> bool {
     var chunk_len: i64 = 0;
     var consumed:  i64 = 0;
     var ended = false;
-    for &b in src[st.lacing_pos..st.lacing_end] {
+    for &b in src[lpos..lend] {
         consumed += 1;
         let seg: i64 = b;
         chunk_len += seg;
@@ -405,6 +410,7 @@ fn fetch_next_serial_page(
         st.lacing_end = page.offset + page.header_len;
         st.page_body_pos = st.lacing_end;
         st.page_end = page.offset + page.total_len;
+        st.page_granule = page.granule_pos;
         return st.pull_page_chunk(src);
     }
     st.err_status = Status.NeedMore;
@@ -443,8 +449,10 @@ fn read_bytes(st: OggPacketStream&, src: const u8[:], dst: u8[:]) -> bool {
             break;
         }
         guard st.ensure_chunk(src) else { return false; }
-        guard st.chunk_pos >= 0 && st.chunk_end <= src.len else { return false; }
-        let src_rem = src[st.chunk_pos..st.chunk_end];
+        let cpos = st.chunk_pos;
+        let cend = st.chunk_end;
+        guard cpos >= 0 && cend >= cpos && cend <= src.len else { return false; }
+        let src_rem = src[cpos..cend];
         let dst_rem = dst[written..];
         let take = min(dst_rem.len, src_rem.len);
         dst_rem[..take].copy_from(src_rem[..take]);
@@ -503,10 +511,12 @@ fn copy_current_packet<B>(st: OggPacketStream&, src: const u8[:], out: B&) -> St
 
     loop {
         if st.chunk_pos < st.chunk_end {
-            guard st.chunk_pos >= 0 && st.chunk_end <= src.len else {
+            let cpos = st.chunk_pos;
+            let cend = st.chunk_end;
+            guard cpos >= 0 && cend >= cpos && cend <= src.len else {
                 return Status.CorruptedData;
             }
-            let chunk = src[st.chunk_pos..st.chunk_end];
+            let chunk = src[cpos..cend];
             guard out.cap - out.len >= chunk.len else {
                 return Status.BufferTooSmall;
             }
@@ -557,11 +567,16 @@ fn ogg_stream_vorbis_comments<B>(
         var key_too_long = false;
         while consumed < elen {
             guard st.ensure_chunk(src) else { return ogg_stream_err(st); }
-            guard st.chunk_pos >= 0 && st.chunk_end >= st.chunk_pos && st.chunk_end <= src.len else {
+            let cpos = st.chunk_pos;
+            let cend = st.chunk_end;
+            guard cpos >= 0 && cend >= cpos && cend <= src.len else {
                 return Status.CorruptedData;
             }
-            let src_rem = src[st.chunk_pos..st.chunk_end];
+            let src_rem = src[cpos..cend];
             let avail = min(elen - consumed, src_rem.len);
+            guard avail >= 0 && avail <= src_rem.len else {
+                return Status.CorruptedData;
+            }
             var matched = false;
             var take = avail;
             for &ch, j in src_rem[..avail] {
@@ -598,10 +613,12 @@ fn ogg_stream_vorbis_comments<B>(
             var pic_ok = true;
             while rem > 0 {
                 guard st.ensure_chunk(src) else { return ogg_stream_err(st); }
-                guard st.chunk_pos >= 0 && st.chunk_end >= st.chunk_pos && st.chunk_end <= src.len else {
+                let cpos = st.chunk_pos;
+                let cend = st.chunk_end;
+                guard cpos >= 0 && cend >= cpos && cend <= src.len else {
                     return Status.CorruptedData;
                 }
-                let src_rem = src[st.chunk_pos..st.chunk_end];
+                let src_rem = src[cpos..cend];
                 let take = min(rem, src_rem.len);
                 let chunk = src_rem[..take];
                 st.chunk_pos += take;
@@ -623,10 +640,12 @@ fn ogg_stream_vorbis_comments<B>(
         var val_read: i64 = 0;
         while val_read < copy_len {
             guard st.ensure_chunk(src) else { return ogg_stream_err(st); }
-            guard st.chunk_pos >= 0 && st.chunk_end >= st.chunk_pos && st.chunk_end <= src.len else {
+            let cpos = st.chunk_pos;
+            let cend = st.chunk_end;
+            guard cpos >= 0 && cend >= cpos && cend <= src.len else {
                 return Status.CorruptedData;
             }
-            let src_rem = src[st.chunk_pos..st.chunk_end];
+            let src_rem = src[cpos..cend];
             let take = min(copy_len - val_read, src_rem.len);
             if take > 0 && val_buf.cap - val_buf.len >= take {
                 val_buf.append(src_rem[..take]);
@@ -656,10 +675,12 @@ fn ogg_stream_flac_picture<B>(
     var ok = true;
     while rem > 0 {
         guard st.ensure_chunk(src) else { return ogg_stream_err(st); }
-        guard st.chunk_pos >= 0 && st.chunk_end >= st.chunk_pos && st.chunk_end <= src.len else {
+        let cpos = st.chunk_pos;
+        let cend = st.chunk_end;
+        guard cpos >= 0 && cend >= cpos && cend <= src.len else {
             return Status.CorruptedData;
         }
-        let src_rem = src[st.chunk_pos..st.chunk_end];
+        let src_rem = src[cpos..cend];
         let take = min(rem, src_rem.len);
         let chunk = src_rem[..take];
         st.chunk_pos += take;
@@ -737,6 +758,7 @@ fn ogg_init_stream(src: const u8[:], bos_page: OggPage) -> OggPacketStream {
         lacing_end:    bos_page.offset + bos_page.header_len,
         page_body_pos: bos_page.offset + bos_page.header_len,
         page_end:      bos_page.offset + bos_page.total_len,
+        page_granule:  bos_page.granule_pos,
         ..
     };
     let _ = st.pull_page_chunk(src);
@@ -778,16 +800,18 @@ fn ogg_read_into<B>(
     if bos_st == OggPageStatus.NeedMore {
         return Status.NeedMore;
     }
+    let bos_hdr = bos_page.header_len;
+    let bos_tot = bos_page.total_len;
     guard bos_st == OggPageStatus.Found
         && bos_page.offset == 0
-        && bos_page.header_len >= 0
-        && bos_page.total_len >= bos_page.header_len
-        && bos_page.total_len <= src.len
+        && bos_hdr >= 0
+        && bos_tot >= bos_hdr
+        && bos_tot <= src.len
     else {
         return Status.CorruptedData;
     }
 
-    let bos_body = src[bos_page.header_len..bos_page.total_len];
+    let bos_body = src[bos_hdr..bos_tot];
     let codec, extra_pkts, bos_parse_st = ogg_parse_bos_header(bos_body, meta);
     guard bos_parse_st.ok() else { return bos_parse_st; }
 
@@ -877,12 +901,20 @@ fn ogg_frame_packet_in_place<B>(
         out.push(0);
     }
     var work = out[pkt_base..];
-    guard total_hdr_bytes >= 0 && pkt_len <= work.len - total_hdr_bytes else {
+    guard total_hdr_bytes > 0 && pkt_len >= 0 && pkt_len <= work.len - total_hdr_bytes else {
         return Status.InvalidFormat;
     }
-    for i in pkt_len {
-        let k = pkt_len - 1 - i;
-        work[total_hdr_bytes + k] = work[k];
+    var shift_rem = pkt_len;
+    while shift_rem > 0 {
+        let take = min(shift_rem, total_hdr_bytes);
+        let src_off = shift_rem - take;
+        let dst_off = src_off + total_hdr_bytes;
+        let dst_end = dst_off + take;
+        guard src_off >= 0 && dst_off >= src_off && dst_end >= dst_off && dst_end <= work.len else {
+            return Status.InvalidFormat;
+        }
+        work[dst_off..dst_end].copy_from(work[src_off..shift_rem]);
+        shift_rem = src_off;
     }
 
     var dst: i64 = 0;
@@ -893,15 +925,22 @@ fn ogg_frame_packet_in_place<B>(
         let page_off = dst;
         let segs_here = min(rem_segs, OGG_MAX_SEGMENTS);
         let hdr_len = OGG_MIN_HEADER_LEN + segs_here;
-        guard segs_here >= 0 && dst >= 0 && hdr_len <= work.len - dst else {
+        let hdr_end = dst + hdr_len;
+        guard segs_here >= 0
+            && hdr_len >= OGG_MIN_HEADER_LEN
+            && dst >= 0
+            && hdr_end >= dst
+            && hdr_end <= work.len
+        else {
             return Status.InvalidFormat;
         }
         let is_first = p_idx == 0;
         let is_last = p_idx == num_pages - 1;
         let flags: u8  = if is_first { 0 } else { OGG_FLAG_CONTINUED };
-        let gran:  u64 = if is_last { granule_pos } else { 0 };
+        let gran:  u64 = if is_last { granule_pos } else { OGG_UNFINISHED_GRANULE };
 
-        var hdr = work[dst..dst + hdr_len];
+        var hdr = work[dst..hdr_end];
+        guard hdr.len >= OGG_MIN_HEADER_LEN else { return Status.InvalidFormat; }
         hdr[0] = 'O';
         hdr[1] = 'g';
         hdr[2] = 'g';
@@ -930,13 +969,35 @@ fn ogg_frame_packet_in_place<B>(
             return Status.InvalidFormat;
         }
         if dst != src_p {
-            for j in body_here {
-                work[dst + j] = work[src_p + j];
+            let gap = src_p - dst;
+            guard gap > 0 else { return Status.InvalidFormat; }
+            var copied: i64 = 0;
+            while copied < body_here {
+                let take = min(body_here - copied, gap);
+                let d_off = dst + copied;
+                let s_off = src_p + copied;
+                let d_end = d_off + take;
+                let s_end = s_off + take;
+                guard d_off >= 0
+                    && s_off >= d_off
+                    && take >= 0
+                    && d_end >= d_off
+                    && d_end <= work.len
+                    && s_end >= s_off
+                    && s_end <= work.len
+                else {
+                    return Status.InvalidFormat;
+                }
+                work[d_off..d_end].copy_from(work[s_off..s_end]);
+                copied += take;
             }
         }
         dst += body_here;
         src_p += body_here;
         rem_bytes -= body_here;
+        guard page_off >= 0 && dst >= page_off && dst <= work.len else {
+            return Status.InvalidFormat;
+        }
         guard ogg_write_page_crc(work[page_off..dst]) else { return Status.InvalidFormat; }
     }
     return Status.Ok;
@@ -958,15 +1019,19 @@ fn ogg_copy_tail_pages<B>(
         if pst == OggPageStatus.NeedMore {
             return Status.NeedMore;
         }
+        let ptot = page.total_len;
+        let pend = pos + ptot;
         guard pst == OggPageStatus.Found
             && page.offset == pos
-            && page.total_len >= OGG_MIN_HEADER_LEN
-            && page.total_len <= src.len - pos
+            && pos >= 0
+            && ptot >= OGG_MIN_HEADER_LEN
+            && pend >= pos
+            && pend <= src.len
         else {
             return Status.CorruptedData;
         }
         let out_off = out.len;
-        let page_slice = src[pos..pos + page.total_len];
+        let page_slice = src[pos..pend];
         guard out.cap - out.len >= page_slice.len else {
             return Status.BufferTooSmall;
         }
@@ -1023,7 +1088,8 @@ fn ogg_emit_same_page_remainder<B>(
         let pkt_base = out.len;
         let cst = st.copy_current_packet(src, out);
         guard cst.ok() else { return cst; }
-        let fst = ogg_frame_packet_in_place(out, pkt_base, serial, next_seqno, 0);
+        let gran = if st.lacing_pos == st.lacing_end { st.page_granule } else { OGG_UNFINISHED_GRANULE };
+        let fst = ogg_frame_packet_in_place(out, pkt_base, serial, next_seqno, gran);
         guard fst.ok() else { return fst; }
     }
     return Status.Ok;
@@ -1041,10 +1107,12 @@ fn ogg_peek_packet_magic7(st: OggPacketStream&, src: const u8[:], out: u8[..7]&)
             }
             return Status.Ok;
         }
-        guard st.chunk_pos >= 0 && st.chunk_end >= st.chunk_pos && st.chunk_end <= src.len else {
+        let cpos = st.chunk_pos;
+        let cend = st.chunk_end;
+        guard cpos >= 0 && cend >= cpos && cend <= src.len else {
             return Status.CorruptedData;
         }
-        let src_rem = src[st.chunk_pos..st.chunk_end];
+        let src_rem = src[cpos..cend];
         let take = min(7 - out.len, src_rem.len);
         if take > 0 && out.cap - out.len >= take {
             out.append(src_rem[..take]);
@@ -1221,10 +1289,11 @@ fn ogg_rewrite_flac<B>(
         new_extra += 1;
     }
 
-    guard out_bos_off >= 0 && bos_total_len >= 0 && bos_total_len <= out.len - out_bos_off else {
+    let bos_end = out_bos_off + bos_total_len;
+    guard out_bos_off >= 0 && bos_total_len >= 0 && bos_end >= out_bos_off && bos_end <= out.len else {
         return Status.CorruptedData;
     }
-    var bos_out = out[out_bos_off..out_bos_off + bos_total_len];
+    var bos_out = out[out_bos_off..bos_end];
     let _ = patch_u16be(bos_out, bos_hdr_len + 7, new_extra);
     guard ogg_write_page_crc(bos_out) else {
         return Status.CorruptedData;
@@ -1268,22 +1337,24 @@ fn ogg_rewrite_comments<B>(
     if bos_st == OggPageStatus.NeedMore {
         return Status.NeedMore;
     }
+    let bos_hdr = bos_page.header_len;
+    let bos_tot = bos_page.total_len;
     guard bos_st == OggPageStatus.Found
         && bos_page.offset == 0
-        && bos_page.header_len >= 0
-        && bos_page.total_len >= bos_page.header_len
-        && bos_page.total_len <= src.len
+        && bos_hdr >= 0
+        && bos_tot >= bos_hdr
+        && bos_tot <= src.len
     else {
         return Status.CorruptedData;
     }
 
-    let bos_body = src[bos_page.header_len..bos_page.total_len];
+    let bos_body = src[bos_hdr..bos_tot];
     var dummy_meta = TagMeta { .. };
     let codec, extra_pkts, bos_parse_st = ogg_parse_bos_header(bos_body, dummy_meta);
     guard bos_parse_st.ok() else { return bos_parse_st; }
 
     let out_bos_off = out.len;
-    let bos_slice = src[..bos_page.total_len];
+    let bos_slice = src[..bos_tot];
     guard out.cap - out.len >= bos_slice.len else { return Status.BufferTooSmall; }
     out.append(bos_slice);
 

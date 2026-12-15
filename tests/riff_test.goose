@@ -300,6 +300,20 @@ fn test_webp_inspect_and_strip() {
     let flags_r, _ = etch::read_u32le(replaced[..], 20);
     assert(flags_r == 0x18);
 
+    // Strip EXIF while keeping XMP, ICCP, ALPHA, VP8 bit-exact (0x34 = 0x20 + 0x10 + 0x04).
+    var keep_xmp: u8[..256] = [];
+    assert(etch::webp_strip_chunks(
+        w_ext[..],
+        "",
+        etch::WebpXmpMode.Keep,
+        etch::WebpIccMode.Keep,
+        keep_xmp,
+    ).ok());
+    let i_kx, st_kx = etch::riff_inspect_webp(keep_xmp[..]);
+    assert(st_kx.ok() && !i_kx.has_exif && i_kx.has_xmp && i_kx.has_icc);
+    let flags_kx, _ = etch::read_u32le(keep_xmp[..], 20);
+    assert(flags_kx == 0x34);
+
     // Overflow rollback check on WebP strip.
     var tiny: u8[..16] = [];
     tiny.append("KEEP");
@@ -311,6 +325,58 @@ fn test_webp_inspect_and_strip() {
         tiny,
     ) == etch::Status.BufferTooSmall);
     assert(tiny[..] == "KEEP");
+
+    // 4. webp_write_exif: upgrade simple VP8 (640x480) to extended VP8X + odd-sized EXIF.
+    let odd_exif: u8[9] = ['I', 'I', '*', 0, 8, 0, 0, 0, 0x77];
+    var up_vp8: u8[..128] = [];
+    assert(etch::webp_write_exif(w_vp8[..], odd_exif[..], etch::WebpXmpMode.Keep, up_vp8).ok());
+    assert((up_vp8.len & 1) == 0);
+    let i_uv8, st_uv8 = etch::riff_inspect_webp(up_vp8[..]);
+    assert(st_uv8.ok() && i_uv8.width == 640 && i_uv8.height == 480 && i_uv8.has_exif);
+    assert(!i_uv8.has_xmp && !i_uv8.has_icc);
+    let uv8_flags, _ = etch::read_u32le(up_vp8[..], 20);
+    assert(uv8_flags == 0x08);
+    let uv8_wm1, _ = etch::riff_read_u24le(up_vp8[..], 24);
+    let uv8_hm1, _ = etch::riff_read_u24le(up_vp8[..], 27);
+    assert(uv8_wm1 == 639 && uv8_hm1 == 479);
+    let ex_s = i_uv8.exif_off;
+    let ex_e = ex_s + 9;
+    assert(ex_s >= 0 && i_uv8.exif_len == 9 && ex_e <= up_vp8.len);
+    assert(up_vp8[ex_s..ex_e] == odd_exif[..]);
+
+    // 5. webp_write_exif: upgrade simple VP8L with alpha bit (1920x1080) -> VP8X with ALPHA | EXIF (0x18).
+    var w_vp8l_alpha: u8[..64] = [];
+    w_vp8l_alpha.append("RIFF");
+    push_le32(w_vp8l_alpha, 0);
+    w_vp8l_alpha.append("WEBP");
+    let bits_a: u32 = (1 << 28) | ((1080 - 1) << 14) | (1920 - 1);
+    var vp8l_a_pay: u8[..8] = [0x2F];
+    push_le32(vp8l_a_pay, bits_a);
+    append_riff(w_vp8l_alpha, "VP8L", vp8l_a_pay[..]);
+    assert(etch::patch_u32le(w_vp8l_alpha[..], 4, (w_vp8l_alpha.len - 8) as! u32));
+
+    var up_vp8l: u8[..128] = [];
+    assert(etch::webp_write_exif(w_vp8l_alpha[..], clean_exif[..], etch::WebpXmpMode.Strip, up_vp8l).ok());
+    let i_uvl, st_uvl = etch::riff_inspect_webp(up_vp8l[..]);
+    assert(st_uvl.ok() && i_uvl.width == 1920 && i_uvl.height == 1080 && i_uvl.has_exif);
+    let uvl_flags, _ = etch::read_u32le(up_vp8l[..], 20);
+    assert(uvl_flags == 0x18);
+
+    // 6. webp_write_exif on existing VP8X: replace EXIF while keeping XMP, ICCP, ALPHA (0x3C).
+    var ext_rep_keep: u8[..256] = [];
+    assert(etch::webp_write_exif(w_ext[..], clean_exif[..], etch::WebpXmpMode.Keep, ext_rep_keep).ok());
+    let i_ek, st_ek = etch::riff_inspect_webp(ext_rep_keep[..]);
+    assert(st_ek.ok() && i_ek.has_exif && i_ek.has_xmp && i_ek.has_icc);
+    let flags_ek, _ = etch::read_u32le(ext_rep_keep[..], 20);
+    assert(flags_ek == 0x3C);
+
+    // Same VP8X with WebpXmpMode.Strip drops XMP and clears 0x04 (0x38).
+    var ext_rep_strip: u8[..256] = [];
+    assert(etch::webp_write_exif(w_ext[..], clean_exif[..], etch::WebpXmpMode.Strip, ext_rep_strip).ok());
+    let i_es, st_es = etch::riff_inspect_webp(ext_rep_strip[..]);
+    assert(st_es.ok() && i_es.has_exif && !i_es.has_xmp && i_es.has_icc);
+    let flags_es, _ = etch::read_u32le(ext_rep_strip[..], 20);
+    assert(flags_es == 0x38);
 }
 
 fn main() {

@@ -27,6 +27,14 @@ struct BenchFixtures {
     jpeg:         u8[..4096] = [],
     png:          u8[..4096] = [],
     tiff:         u8[..1024] = [],
+    tiff_px:      u8[..1024] = [],
+    aiff:         u8[..2048] = [],
+    asf:          u8[..2048] = [],
+    apev2:        u8[..1024] = [],
+    heif:         u8[..2048] = [],
+    gif:          u8[..1024] = [],
+    svg:          u8[..1024] = [],
+    jxl:          u8[..1024] = [],
 }
 
 fn push_be16<B>(out: B&, v: u16) { assert(etch::write_u16be(out, v)); }
@@ -142,6 +150,159 @@ fn build_le_tiff<B>(out: B&, orient: u16) {
     out.append(make);
     out.append(artist);
     out.append(dto);
+}
+
+fn build_tiff_with_pixels<B>(out: B&, tiff_exif: const u8[:]) {
+    let _ = tiff_exif;
+    out.clear();
+    out.append("II");
+    push_le16(out, 0x002A);
+    push_le32(out, 8);
+    let n0:      i64 = 12;
+    let ifd0_sz: i64 = 2 + n0 * 12 + 4;
+    let gps_off: i64 = 8 + ifd0_sz;
+    let gps_sz:  i64 = 2 + 1 * 12 + 4;
+    var dc: i64 = gps_off + gps_sz;
+    let bps_off = dc as! u32; dc += 6;
+    let art = "TiffBench\0";
+    let art_off = dc as! u32; dc += art.len;
+    let xmp = "<x:xmpmeta><dc:title>Tiff</dc:title></x:xmpmeta>";
+    let xmp_off = dc as! u32; dc += xmp.len;
+    let px_off = dc as! u32;
+    let px_len: u32 = 48;
+
+    push_le16(out, n0 as! u16);
+    push_le16(out, 0x0100); push_le16(out, 3); push_le32(out, 1); push_le32(out, 4);
+    push_le16(out, 0x0101); push_le16(out, 3); push_le32(out, 1); push_le32(out, 4);
+    push_le16(out, 0x0102); push_le16(out, 3); push_le32(out, 3); push_le32(out, bps_off);
+    push_le16(out, 0x0103); push_le16(out, 3); push_le32(out, 1); push_le32(out, 1);
+    push_le16(out, 0x0106); push_le16(out, 3); push_le32(out, 1); push_le32(out, 2);
+    push_le16(out, 0x0111); push_le16(out, 4); push_le32(out, 1); push_le32(out, px_off);
+    push_le16(out, 0x0115); push_le16(out, 3); push_le32(out, 1); push_le32(out, 3);
+    push_le16(out, 0x0116); push_le16(out, 3); push_le32(out, 1); push_le32(out, 4);
+    push_le16(out, 0x0117); push_le16(out, 4); push_le32(out, 1); push_le32(out, px_len);
+    push_le16(out, 0x013B); push_le16(out, 2); push_le32(out, art.len as! u32); push_le32(out, art_off);
+    push_le16(out, 0x02BC); push_le16(out, 1); push_le32(out, xmp.len as! u32); push_le32(out, xmp_off);
+    push_le16(out, 0x8825); push_le16(out, 4); push_le32(out, 1); push_le32(out, gps_off as! u32);
+    push_le32(out, 0);
+
+    push_le16(out, 1);
+    push_le16(out, 0x0001); push_le16(out, 2); push_le32(out, 2); out.append("N\0\0\0");
+    push_le32(out, 0);
+
+    push_le16(out, 8); push_le16(out, 8); push_le16(out, 8);
+    out.append(art);
+    out.append(xmp);
+    for _ in 48 { out.push(0x44); }
+}
+
+fn build_asf<B>(out: B&) {
+    out.clear();
+    out.append(etch::ASF_GUID_HEADER[..]);
+    push_le64(out, 0);
+    push_le32(out, 4);
+    out.push(0x01); out.push(0x02);
+
+    let fp_off = out.len;
+    out.append(etch::ASF_GUID_FILE_PROPS[..]);
+    push_le64(out, 104);
+    for _ in 40 { out.push(0); }
+    push_le64(out, 20_000_000);
+    for _ in 32 { out.push(0); }
+    assert(out.len - fp_off == 104);
+
+    let sp_off = out.len;
+    out.append(etch::ASF_GUID_STREAM_PROPS[..]);
+    push_le64(out, 94);
+    out.append(etch::ASF_GUID_AUDIO_MEDIA[..]);
+    for _ in 24 { out.push(0); }
+    push_le32(out, 16); push_le32(out, 0);
+    for _ in 6 { out.push(0); }
+    push_le16(out, 0x0161); push_le16(out, 2);
+    push_le32(out, 44100); push_le32(out, 16000);
+    push_le16(out, 4); push_le16(out, 16);
+    assert(out.len - sp_off == 94);
+
+    var t_u16: u8[..64] = [];
+    var a_u16: u8[..64] = [];
+    assert(etch::utf8_to_utf16("Bench ASF", etch::Utf16Endian.Little, etch::Utf16Bom.Omit, etch::Utf16Null.Write, t_u16));
+    assert(etch::utf8_to_utf16("ASF Artist", etch::Utf16Endian.Little, etch::Utf16Bom.Omit, etch::Utf16Null.Write, a_u16));
+    out.append(etch::ASF_GUID_CONTENT_DESC[..]);
+    push_le64(out, (34 + t_u16.len + a_u16.len) as u64);
+    push_le16(out, t_u16.len as! u16);
+    push_le16(out, a_u16.len as! u16);
+    push_le16(out, 0); push_le16(out, 0); push_le16(out, 0);
+    out.append(t_u16[..]);
+    out.append(a_u16[..]);
+
+    var k_u16: u8[..64] = [];
+    var v_u16: u8[..64] = [];
+    assert(etch::utf8_to_utf16("WM/AlbumTitle", etch::Utf16Endian.Little, etch::Utf16Bom.Omit, etch::Utf16Null.Write, k_u16));
+    assert(etch::utf8_to_utf16("ASF Album", etch::Utf16Endian.Little, etch::Utf16Bom.Omit, etch::Utf16Null.Write, v_u16));
+    out.append(etch::ASF_GUID_EXT_CONTENT_DESC[..]);
+    push_le64(out, (32 + k_u16.len + v_u16.len) as u64);
+    push_le16(out, 1);
+    push_le16(out, k_u16.len as! u16);
+    out.append(k_u16[..]);
+    push_le16(out, 0);
+    push_le16(out, v_u16.len as! u16);
+    out.append(v_u16[..]);
+
+    assert(etch::patch_u64le(out[..], 16, out.len as u64));
+    const data_guid: u8[16] = [0x36, 0x26, 0xB2, 0x75, 0x8E, 0x66, 0xCF, 0x11, 0xA6, 0xD9, 0x00, 0xAA, 0x00, 0x62, 0xCE, 0x6C];
+    out.append(data_guid[..]);
+    push_le64(out, 50);
+    for _ in 26 { out.push(0); }
+}
+
+fn build_heif<B>(out: B&, tiff_bytes: const u8[:]) {
+    out.clear();
+    let ftyp = box_begin(out, "ftyp");
+    out.append("heic"); push_be32(out, 0); out.append("mif1heic");
+    box_end(out, ftyp);
+
+    let hmeta = box_begin(out, "meta");
+    push_be32(out, 0);
+    let pitm = box_begin(out, "pitm");
+    push_be32(out, 0); push_be16(out, 1);
+    box_end(out, pitm);
+    let iprp = box_begin(out, "iprp");
+    let ipco = box_begin(out, "ipco");
+    let ispe = box_begin(out, "ispe");
+    push_be32(out, 0); push_be32(out, 320); push_be32(out, 240);
+    box_end(out, ispe);
+    box_end(out, ipco);
+    let ipma = box_begin(out, "ipma");
+    push_be32(out, 0); push_be32(out, 1); push_be16(out, 1);
+    out.push(1); out.push(0x01);
+    box_end(out, ipma);
+    box_end(out, iprp);
+
+    let iinf = box_begin(out, "iinf");
+    push_be32(out, 0); push_be16(out, 1);
+    let infe = box_begin(out, "infe");
+    push_be32(out, 0x02000000); push_be16(out, 5); push_be16(out, 0);
+    out.append("Exif\0");
+    box_end(out, infe);
+    box_end(out, iinf);
+
+    let iloc = box_begin(out, "iloc");
+    push_be32(out, 0);
+    out.push(0x44); out.push(0x00);
+    push_be16(out, 1); push_be16(out, 5); push_be16(out, 0); push_be16(out, 1);
+    let iloc_off_pos = out.len;
+    push_be32(out, 0);
+    push_be32(out, (10 + tiff_bytes.len) as! u32);
+    box_end(out, iloc);
+    box_end(out, hmeta);
+
+    let mdat = box_begin(out, "mdat");
+    let ex_off = out.len;
+    push_be32(out, 6);
+    out.append("Exif\0\0");
+    out.append(tiff_bytes);
+    box_end(out, mdat);
+    assert(etch::patch_u32be(out[..], iloc_off_pos, ex_off as! u32));
 }
 
 fn build_mp4<B>(out: B&, moov_off_out: i64&, tail_moov: bool) {
@@ -360,12 +521,58 @@ fn build_fixtures(fx: BenchFixtures&) {
     const idat: u8[16] = [0x78, 0x9C, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14];
     assert(etch::png_write_chunk("IDAT", idat[..], fx.png).ok());
     assert(etch::png_write_chunk("IEND", "", fx.png).ok());
+
+    // 11. TIFF with pixel strip, AIFF, ASF, APEv2, HEIF, GIF, SVG, JXL.
+    build_tiff_with_pixels(fx.tiff_px, fx.tiff[..]);
+
+    fx.aiff.append("FORM"); push_be32(fx.aiff, 0); fx.aiff.append("AIFF");
+    let comm_off = fx.aiff.len;
+    fx.aiff.append("COMM"); push_be32(fx.aiff, 18);
+    push_be16(fx.aiff, 2); push_be32(fx.aiff, 4410); push_be16(fx.aiff, 16);
+    const sr_44100: u8[10] = [0x40, 0x0E, 0xAC, 0x44, 0, 0, 0, 0, 0, 0];
+    fx.aiff.append(sr_44100[..]);
+    assert(fx.aiff.len - comm_off == 26);
+    fx.aiff.append("NAME"); push_be32(fx.aiff, 10); fx.aiff.append("Bench AIFF");
+    fx.aiff.append("AUTH"); push_be32(fx.aiff, 11); fx.aiff.append("AIFF Artist"); fx.aiff.push(0);
+    fx.aiff.append("SSND"); push_be32(fx.aiff, 16);
+    for _ in 16 { fx.aiff.push(0); }
+    assert(etch::patch_u32be(fx.aiff[..], 4, (fx.aiff.len - 8) as! u32));
+
+    build_asf(fx.asf);
+
+    var raw_ape_mp3: u8[..64] = [];
+    for _ in 16 { raw_ape_mp3.push(0xFF); raw_ape_mp3.push(0xFB); }
+    assert(etch::apev2_rewrite(raw_ape_mp3[..], bag, meta, etch::PictureMime.None, "", etch::WriteOpts { .. }, fx.apev2).ok());
+
+    build_heif(fx.heif, fx.tiff[..]);
+
+    fx.gif.append("GIF89a");
+    push_le16(fx.gif, 320); push_le16(fx.gif, 240);
+    fx.gif.push(0); fx.gif.push(0); fx.gif.push(0);
+    fx.gif.push(0x21); fx.gif.push(0xFE); fx.gif.push(9); fx.gif.append("Bench GIF"); fx.gif.push(0);
+    fx.gif.push(0x3B);
+
+    fx.svg.append("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"64\" height=\"64\"><metadata><dc:title>BenchSvg</dc:title></metadata><!-- c --><rect width=\"64\" height=\"64\"/></svg>");
+
+    fx.jxl.append(etch::JXL_CONTAINER_SIG[..]);
+    let jftyp = box_begin(fx.jxl, "ftyp");
+    fx.jxl.append("jxl "); push_be32(fx.jxl, 0); fx.jxl.append("jxl ");
+    box_end(fx.jxl, jftyp);
+    let jex = box_begin(fx.jxl, "Exif");
+    push_be32(fx.jxl, 0); fx.jxl.append(fx.tiff[..]);
+    box_end(fx.jxl, jex);
+    let jxml = box_begin(fx.jxl, "xml ");
+    fx.jxl.append("<x:xmpmeta/>");
+    box_end(fx.jxl, jxml);
+    let jxlc = box_begin(fx.jxl, "jxlc");
+    push_be32(fx.jxl, 0);
+    box_end(fx.jxl, jxlc);
 }
 
 fn bench_detect(suite: lit::BenchSuite&, fx: const BenchFixtures&) {
     lit::bench(suite, "Detect_Formats") { b =>
         var checksum: u64 = 0;
-        let bytes_per = 10 * 32;
+        let bytes_per = 17 * 32;
         lit::bench_set_bytes(b, bytes_per);
         lit::bench_reset_timer(b);
         for _ in b.n {
@@ -379,11 +586,20 @@ fn bench_detect(suite: lit::BenchSuite&, fx: const BenchFixtures&) {
             let c7, _ = etch::detect(fx.jpeg[..]);
             let c8, _ = etch::detect(fx.png[..]);
             let c9, _ = etch::detect(fx.tiff[..]);
+            let c10, _ = etch::detect(fx.aiff[..]);
+            let c11, _ = etch::detect(fx.asf[..]);
+            let c12, _ = etch::detect(fx.apev2[..]);
+            let c13, m13 = etch::detect(fx.heif[..]);
+            let c14, _ = etch::detect(fx.gif[..]);
+            let c15, _ = etch::detect(fx.svg[..]);
+            let c16, _ = etch::detect(fx.jxl[..]);
             assert(c0 == etch::ContainerKind.Id3v2 && c1 == etch::ContainerKind.Flac && c2 == etch::ContainerKind.Ogg);
             assert(c3 == etch::ContainerKind.Mp4 && c4 == etch::ContainerKind.Webm && c5 == etch::ContainerKind.Wav);
             assert(c6 == etch::ContainerKind.Webp && c7 == etch::ContainerKind.Jpeg && c8 == etch::ContainerKind.Png);
-            assert(c9 == etch::ContainerKind.Tiff);
-            checksum += 10;
+            assert(c9 == etch::ContainerKind.Tiff && c10 == etch::ContainerKind.Aiff && c11 == etch::ContainerKind.Asf);
+            assert(c12 == etch::ContainerKind.Ape && c13 == etch::ContainerKind.Mp4 && m13 == etch::MediaKind.Image);
+            assert(c14 == etch::ContainerKind.Gif && c15 == etch::ContainerKind.Svg && c16 == etch::ContainerKind.Jxl);
+            checksum += 17;
         }
         lit::bench_stop_timer(b);
         assert(checksum > 0);
@@ -534,15 +750,27 @@ fn main() {
     bench_read_bag_case(suite, "Read_MP4_Moov", fx.mp4_head[..]);
     bench_read_bag_case(suite, "Read_WebM_EBML", fx.webm[..]);
     bench_read_bag_case(suite, "Read_WAV_RIFF", fx.wav[..]);
+    bench_read_bag_case(suite, "Read_AIFF_ID3", fx.aiff[..]);
+    bench_read_bag_case(suite, "Read_ASF_WMA", fx.asf[..]);
+    bench_read_bag_case(suite, "Read_APEv2", fx.apev2[..]);
     bench_read_bag_case(suite, "Read_JPEG_EXIF_XMP", fx.jpeg[..]);
     bench_read_bag_case(suite, "Read_PNG_Chunks", fx.png[..]);
+    bench_read_bag_case(suite, "Read_HEIF_EXIF", fx.heif[..]);
+    bench_read_bag_case(suite, "Read_GIF_Comment", fx.gif[..]);
     bench_write_case(suite, "Write_ID3v2", fx.id3_mp3[..], wbag, wmeta, true, false);
     bench_write_case(suite, "Write_FLAC_InPlace", fx.flac[..], wbag, wmeta, true, true);
     bench_write_case(suite, "Write_Ogg_Opus", fx.ogg_opus[..], wbag, wmeta, true, false);
     bench_write_case(suite, "Write_MP4_ShiftOffsets", fx.mp4_head[..], wbag, wmeta, true, false);
+    bench_write_case(suite, "Write_AIFF_ID3", fx.aiff[..], wbag, wmeta, true, false);
+    bench_write_case(suite, "Write_ASF_WMA", fx.asf[..], wbag, wmeta, false, false);
     bench_strip_case(suite, "Strip_JPEG_Privacy", fx.jpeg[..]);
     bench_strip_case(suite, "Strip_PNG_Privacy", fx.png[..]);
     bench_strip_case(suite, "Strip_WebP_Privacy", fx.webp[..]);
+    bench_strip_case(suite, "Strip_TIFF_Pixels", fx.tiff_px[..]);
+    bench_strip_case(suite, "Strip_HEIF_Privacy", fx.heif[..]);
+    bench_strip_case(suite, "Strip_GIF_Privacy", fx.gif[..]);
+    bench_strip_case(suite, "Strip_SVG_Privacy", fx.svg[..]);
+    bench_strip_case(suite, "Strip_JXL_Privacy", fx.jxl[..]);
     bench_strip_case(suite, "Strip_WebM_InPlace", fx.webm[..]);
     bench_probe_and_core(suite, fx);
     lit::finish_bench_suite(suite);

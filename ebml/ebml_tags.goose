@@ -34,6 +34,7 @@ const EBML_ID_WRITING_APP:       u32 = 0x5741;
 const EBML_ID_TRACKS:            u32 = 0x1654AE6B;
 const EBML_ID_TRACK_ENTRY:       u32 = 0xAE;
 const EBML_ID_TRACK_TYPE:        u32 = 0x83;
+const EBML_ID_TRACK_NAME:        u32 = 0x536E;
 const EBML_ID_CODEC_ID:          u32 = 0x86;
 const EBML_ID_CODEC_PRIVATE:     u32 = 0x63A2;
 const EBML_ID_VIDEO:             u32 = 0xE0;
@@ -896,21 +897,21 @@ fn ebml_read_elements<B>(
     return Status.Ok;
 }
 
-fn ebml_open_segment(src: const u8[:]) -> i64, i64, Status {
-    guard src.len >= 4 else { return 0, 0, Status.NeedMore; }
+fn ebml_open_segment_elem(src: const u8[:]) -> EbmlElem, Status {
+    guard src.len >= 4 else { return EbmlElem { .. }, Status.NeedMore; }
     let hdr, st = ebml_next_element(src, 0, src.len, EbmlBoundsMode.TopLevel);
-    guard st.ok() else { return 0, 0, st; }
-    guard hdr.id == EBML_ID_EBML else { return 0, 0, Status.InvalidFormat; }
+    guard st.ok() else { return EbmlElem { .. }, st; }
+    guard hdr.id == EBML_ID_EBML else { return EbmlElem { .. }, Status.InvalidFormat; }
 
     var hp = hdr.payload_start;
     while hp < hdr.end {
         let sub, sst = ebml_next_element(src, hp, hdr.end, EbmlBoundsMode.Nested);
-        guard sst.ok() else { return 0, 0, Status.InvalidFormat; }
+        guard sst.ok() else { return EbmlElem { .. }, Status.InvalidFormat; }
         hp = sub.end;
         if sub.id == EBML_ID_DOC_TYPE {
             let dt = trim_before_nul(sub.payload(src));
             guard dt.len == 0 || ascii_ieq(dt, "webm") || ascii_ieq(dt, "matroska") else {
-                return 0, 0, Status.UnsupportedFormat;
+                return EbmlElem { .. }, Status.UnsupportedFormat;
             }
         }
     }
@@ -919,16 +920,22 @@ fn ebml_open_segment(src: const u8[:]) -> i64, i64, Status {
     for _ in src.len {
         guard p < src.len else { break; }
         let seg, est = ebml_peek_element(src, p, src.len, EbmlBoundsMode.TopLevel);
-        guard est.ok() else { return 0, 0, est; }
+        guard est.ok() else { return EbmlElem { .. }, est; }
         if seg.id == EBML_ID_SEGMENT {
-            return seg.payload_start, seg.end, Status.Ok;
+            return seg, Status.Ok;
         }
         if seg.id != EBML_ID_VOID && seg.id != EBML_ID_CRC32 {
-            return 0, 0, Status.InvalidFormat;
+            return EbmlElem { .. }, Status.InvalidFormat;
         }
         p = seg.end;
     }
-    return 0, 0, Status.NeedMore;
+    return EbmlElem { .. }, Status.NeedMore;
+}
+
+fn ebml_open_segment(src: const u8[:]) -> i64, i64, Status {
+    let seg, st = ebml_open_segment_elem(src);
+    guard st.ok() else { return 0, 0, st; }
+    return seg.payload_start, seg.end, Status.Ok;
 }
 
 // Probes a WebM / Matroska EBML prefix `head` (of total `file_size`), extracting `Info`,
@@ -1074,7 +1081,7 @@ fn ebml_find_tag_spans<S>(src: const u8[:], spans_out: S&) -> Status {
 fn ebml_void_elem(buf: u8[:], elem: EbmlElem) -> Status {
     let elem_off = elem.offset;
     let elem_end = elem.end;
-    guard elem_off >= 0 && elem_end - elem_off >= 2 && elem_end <= buf.len else {
+    guard elem_off >= 0 && elem_off <= elem_end && elem_end - elem_off >= 2 && elem_end <= buf.len else {
         return Status.CorruptedData;
     }
     var span = buf[elem_off..elem_end];
@@ -1102,13 +1109,13 @@ fn ebml_void_elem(buf: u8[:], elem: EbmlElem) -> Status {
     return Status.Ok;
 }
 
-fn ebml_strip_info_in_place(buf: u8[:], info: EbmlElem) -> Status {
+fn ebml_strip_info_in_place(buf: u8[:], info: EbmlElem) -> bool, Status {
     var has_priv = false;
     var p = info.payload_start;
     while p < info.end {
         let c, cst = ebml_next_element(buf, p, info.end, EbmlBoundsMode.Nested);
         guard cst.ok() else {
-            return cst;
+            return false, cst;
         }
         if c.id == EBML_ID_TITLE || c.id == EBML_ID_MUXING_APP || c.id == EBML_ID_WRITING_APP {
             has_priv = true;
@@ -1116,7 +1123,7 @@ fn ebml_strip_info_in_place(buf: u8[:], info: EbmlElem) -> Status {
         p = c.end;
     }
     if !has_priv {
-        return Status.Ok;
+        return false, Status.Ok;
     }
     p = info.payload_start;
     while p < info.end {
@@ -1125,16 +1132,228 @@ fn ebml_strip_info_in_place(buf: u8[:], info: EbmlElem) -> Status {
         if c.id == EBML_ID_TITLE || c.id == EBML_ID_MUXING_APP || c.id == EBML_ID_WRITING_APP || c.id == EBML_ID_CRC32 {
             let vst = ebml_void_elem(buf, c);
             guard vst.ok() else {
-                return vst;
+                return false, vst;
             }
         }
         p = next_p;
     }
-    return Status.Ok;
+    return true, Status.Ok;
 }
 
-// Marks top-level Segment `Tags` and `Attachments` elements (plus `Info` title/app tags) in `buf`
-// as EBML `Void` (`0xEC`) and zeros their payload bytes in place without shifting Cluster offsets.
+fn ebml_validate_seek_head(buf: const u8[:], sh: EbmlElem) -> bool, bool, Status {
+    var has_tags = false;
+    var has_atts = false;
+    var p = sh.payload_start;
+    while p < sh.end {
+        let sk, st = ebml_next_element(buf, p, sh.end, EbmlBoundsMode.Nested);
+        guard st.ok() else { return false, false, st; }
+        p = sk.end;
+        guard sk.id == EBML_ID_SEEK else { continue; }
+        var sp = sk.payload_start;
+        while sp < sk.end {
+            let c, cst = ebml_next_element(buf, sp, sk.end, EbmlBoundsMode.Nested);
+            guard cst.ok() else { return false, false, cst; }
+            sp = c.end;
+            if c.id == EBML_ID_SEEK_ID {
+                let pay = c.payload(buf);
+                if pay.len >= 1 && pay.len <= 4 {
+                    let sid = ebml_be_u64(pay) as! u32;
+                    if sid == EBML_ID_TAGS { has_tags = true; }
+                    else if sid == EBML_ID_ATTACHMENTS { has_atts = true; }
+                }
+            }
+        }
+    }
+    return has_tags, has_atts, Status.Ok;
+}
+
+fn ebml_strip_seek_head(buf: u8[:], sh: EbmlElem, strip_atts: bool) -> bool, Status {
+    var mutated = false;
+    var p = sh.payload_start;
+    while p < sh.end {
+        let sk, st = ebml_next_element(buf, p, sh.end, EbmlBoundsMode.Nested);
+        guard st.ok() else { return false, st; }
+        p = sk.end;
+        guard sk.id == EBML_ID_SEEK else { continue; }
+        var sp = sk.payload_start;
+        var should_void = false;
+        while sp < sk.end {
+            let c, cst = ebml_next_element(buf, sp, sk.end, EbmlBoundsMode.Nested);
+            guard cst.ok() else { return false, cst; }
+            sp = c.end;
+            if c.id == EBML_ID_SEEK_ID {
+                let pay = c.payload(buf);
+                if pay.len >= 1 && pay.len <= 4 {
+                    let sid = ebml_be_u64(pay) as! u32;
+                    if sid == EBML_ID_TAGS || (strip_atts && sid == EBML_ID_ATTACHMENTS) {
+                        should_void = true;
+                    }
+                }
+            }
+        }
+        if should_void {
+            let vst = ebml_void_elem(buf, sk);
+            guard vst.ok() else { return false, vst; }
+            mutated = true;
+        }
+    }
+    if mutated {
+        p = sh.payload_start;
+        while p < sh.end {
+            let c, cst = ebml_next_element(buf, p, sh.end, EbmlBoundsMode.Nested);
+            guard cst.ok() else { return false, cst; }
+            p = c.end;
+            if c.id == EBML_ID_CRC32 {
+                let vst = ebml_void_elem(buf, c);
+                guard vst.ok() else { return false, vst; }
+            }
+        }
+    }
+    return mutated, Status.Ok;
+}
+
+fn ebml_validate_tracks(buf: const u8[:], tracks: EbmlElem) -> bool, Status {
+    var has_name = false;
+    var p = tracks.payload_start;
+    while p < tracks.end {
+        let entry, st = ebml_next_element(buf, p, tracks.end, EbmlBoundsMode.Nested);
+        guard st.ok() else { return false, st; }
+        p = entry.end;
+        guard entry.id == EBML_ID_TRACK_ENTRY else { continue; }
+        var ep = entry.payload_start;
+        while ep < entry.end {
+            let c, est = ebml_next_element(buf, ep, entry.end, EbmlBoundsMode.Nested);
+            guard est.ok() else { return false, est; }
+            ep = c.end;
+            if c.id == EBML_ID_TRACK_NAME {
+                has_name = true;
+            }
+        }
+    }
+    return has_name, Status.Ok;
+}
+
+fn ebml_strip_tracks_in_place(buf: u8[:], tracks: EbmlElem) -> bool, Status {
+    var tracks_mut = false;
+    var p = tracks.payload_start;
+    while p < tracks.end {
+        let entry, st = ebml_next_element(buf, p, tracks.end, EbmlBoundsMode.Nested);
+        guard st.ok() else { return false, st; }
+        p = entry.end;
+        guard entry.id == EBML_ID_TRACK_ENTRY else { continue; }
+
+        var entry_mut = false;
+        var ep = entry.payload_start;
+        while ep < entry.end {
+            let c, est = ebml_next_element(buf, ep, entry.end, EbmlBoundsMode.Nested);
+            guard est.ok() else { return false, est; }
+            ep = c.end;
+            if c.id == EBML_ID_TRACK_NAME {
+                let vst = ebml_void_elem(buf, c);
+                guard vst.ok() else { return false, vst; }
+                entry_mut = true;
+                tracks_mut = true;
+            }
+        }
+        if entry_mut {
+            ep = entry.payload_start;
+            while ep < entry.end {
+                let c, est = ebml_next_element(buf, ep, entry.end, EbmlBoundsMode.Nested);
+                guard est.ok() else { return false, est; }
+                ep = c.end;
+                if c.id == EBML_ID_CRC32 {
+                    let vst = ebml_void_elem(buf, c);
+                    guard vst.ok() else { return false, vst; }
+                }
+            }
+        }
+    }
+    if tracks_mut {
+        p = tracks.payload_start;
+        while p < tracks.end {
+            let c, st = ebml_next_element(buf, p, tracks.end, EbmlBoundsMode.Nested);
+            guard st.ok() else { return false, st; }
+            p = c.end;
+            if c.id == EBML_ID_CRC32 {
+                let vst = ebml_void_elem(buf, c);
+                guard vst.ok() else { return false, vst; }
+            }
+        }
+    }
+    return tracks_mut, Status.Ok;
+}
+
+fn ebml_validate_tail_meta_elem(buf: const u8[:], elem: EbmlElem) -> bool {
+    guard !elem.is_unknown_size && elem.end - elem.offset >= 6 && elem.end <= buf.len else {
+        return false;
+    }
+    var saw_item = false;
+    var p = elem.payload_start;
+    while p < elem.end {
+        let child, st = ebml_next_element(buf, p, elem.end, EbmlBoundsMode.Nested);
+        guard st.ok() else { return false; }
+        p = child.end;
+        if child.id == EBML_ID_VOID || child.id == EBML_ID_CRC32 {
+            continue;
+        }
+        if elem.id == EBML_ID_TAGS {
+            guard child.id == EBML_ID_TAG else { return false; }
+            saw_item = true;
+        } else if elem.id == EBML_ID_ATTACHMENTS {
+            guard child.id == EBML_ID_ATTACHED_FILE else { return false; }
+            saw_item = true;
+        } else {
+            return false;
+        }
+        var cp = child.payload_start;
+        while cp < child.end {
+            let sub, sst = ebml_next_element(buf, cp, child.end, EbmlBoundsMode.Nested);
+            guard sst.ok() else { return false; }
+            cp = sub.end;
+        }
+    }
+    return saw_item;
+}
+
+fn ebml_scan_tail_tags(
+    buf:        u8[:],
+    start:      i64,
+    end:        i64,
+    strip_atts: bool,
+    mutate:     bool,
+) -> bool, Status {
+    guard start >= 0 && start <= end && end <= buf.len else { return false, Status.CorruptedData; }
+    var found = false;
+    var pos = start;
+    while pos <= end - 6 {
+        guard pos >= 0 && pos + 4 <= end && end <= buf.len else { break; }
+        let b0 = buf[pos];
+        let b1 = buf[pos + 1];
+        let b2 = buf[pos + 2];
+        let b3 = buf[pos + 3];
+        let is_tags = b0 == 0x12 && b1 == 0x54 && b2 == 0xC3 && b3 == 0x67;
+        let is_atts = strip_atts && b0 == 0x19 && b1 == 0x41 && b2 == 0xA4 && b3 == 0x69;
+        if is_tags || is_atts {
+            let cand, est = ebml_next_element(buf, pos, end, EbmlBoundsMode.Nested);
+            if est.ok() && ebml_validate_tail_meta_elem(buf, cand) {
+                found = true;
+                let next_p = cand.end;
+                if mutate {
+                    let vst = ebml_void_elem(buf, cand);
+                    guard vst.ok() else { return false, vst; }
+                }
+                pos = next_p;
+                continue;
+            }
+        }
+        pos += 1;
+    }
+    return found, Status.Ok;
+}
+
+// Marks top-level Segment `Tags` and `Attachments` elements, `SeekHead` pointers to them,
+// `Info` title/app tags, `TrackEntry/Name` strings, mutated parent `CRC-32` elements, and
+// trailing `Tags`/`Attachments` after unknown-size `Cluster` as EBML `Void` (`0xEC`).
 //
 // Example:
 //   let st = ebml_strip_tags_in_place(mkv_buf[..]);
@@ -1142,36 +1361,401 @@ fn ebml_strip_tags_in_place(buf: u8[:]) -> Status {
     let seg_start, seg_end, seg_st = ebml_open_segment(buf);
     guard seg_st.ok() else { return seg_st; }
 
-    // Validate full sibling chain (and Info children) before mutating so truncated elements fail closed cleanly.
+    var seg_mutated = false;
     var p = seg_start;
     while p < seg_end {
         let elem, est = ebml_next_element(buf, p, seg_end, EbmlBoundsMode.Nested);
         guard est.ok() else { return est; }
-        if elem.id == EBML_ID_INFO {
+        if elem.id == EBML_ID_TAGS || elem.id == EBML_ID_ATTACHMENTS {
+            seg_mutated = true;
+        } else if elem.id == EBML_ID_SEEK_HEAD {
+            let ht, ha, sh_st = ebml_validate_seek_head(buf, elem);
+            guard sh_st.ok() else { return sh_st; }
+            if ht || ha { seg_mutated = true; }
+        } else if elem.id == EBML_ID_INFO {
             var ip = elem.payload_start;
             while ip < elem.end {
                 let ic, icst = ebml_next_element(buf, ip, elem.end, EbmlBoundsMode.Nested);
                 guard icst.ok() else { return icst; }
+                if ic.id == EBML_ID_TITLE || ic.id == EBML_ID_MUXING_APP || ic.id == EBML_ID_WRITING_APP {
+                    seg_mutated = true;
+                }
                 ip = ic.end;
             }
+        } else if elem.id == EBML_ID_TRACKS {
+            let hn, tr_st = ebml_validate_tracks(buf, elem);
+            guard tr_st.ok() else { return tr_st; }
+            if hn { seg_mutated = true; }
         }
-        if elem.is_unknown_size { break; }
+        if elem.is_unknown_size {
+            if elem.id == EBML_ID_CLUSTER {
+                let tail_hit, _ = ebml_scan_tail_tags(buf, elem.payload_start, seg_end, true, false);
+                if tail_hit { seg_mutated = true; }
+            }
+            break;
+        }
         p = elem.end;
+    }
+
+    if !seg_mutated {
+        return Status.Ok;
     }
 
     p = seg_start;
     while p < seg_end {
         let elem, _ = ebml_next_element(buf, p, seg_end, EbmlBoundsMode.Nested);
         let elem_end = elem.end;
-        if elem.id == EBML_ID_TAGS || elem.id == EBML_ID_ATTACHMENTS {
+        if elem.id == EBML_ID_TAGS || elem.id == EBML_ID_ATTACHMENTS || elem.id == EBML_ID_CRC32 {
             let vst = ebml_void_elem(buf, elem);
             guard vst.ok() else { return vst; }
+        } else if elem.id == EBML_ID_SEEK_HEAD {
+            let _, sh_st = ebml_strip_seek_head(buf, elem, true);
+            guard sh_st.ok() else { return sh_st; }
         } else if elem.id == EBML_ID_INFO {
-            let ist = ebml_strip_info_in_place(buf, elem);
+            let _, ist = ebml_strip_info_in_place(buf, elem);
             guard ist.ok() else { return ist; }
+        } else if elem.id == EBML_ID_TRACKS {
+            let _, tr_st = ebml_strip_tracks_in_place(buf, elem);
+            guard tr_st.ok() else { return tr_st; }
         }
-        if elem.is_unknown_size { break; }
+        if elem.is_unknown_size {
+            if elem.id == EBML_ID_CLUSTER {
+                let _, tst = ebml_scan_tail_tags(buf, elem.payload_start, seg_end, true, true);
+                guard tst.ok() else { return tst; }
+            }
+            break;
+        }
         p = elem_end;
     }
+    return Status.Ok;
+}
+
+fn ebml_pick_text(
+    meta_s: const u8[:],
+    bag:    const TagBag&,
+    k0:     const u8[:],
+    k1:     const u8[:],
+    k2:     const u8[:] = "",
+    k3:     const u8[:] = "",
+) -> const u8[:] {
+    if meta_s.len > 0 { return meta_s; }
+    let v0, ok0 = bag.get_text(k0);
+    if ok0 && v0.len > 0 { return v0; }
+    if k1.len > 0 {
+        let v1, ok1 = bag.get_text(k1);
+        if ok1 && v1.len > 0 { return v1; }
+    }
+    if k2.len > 0 {
+        let v2, ok2 = bag.get_text(k2);
+        if ok2 && v2.len > 0 { return v2; }
+    }
+    if k3.len > 0 {
+        let v3, ok3 = bag.get_text(k3);
+        if ok3 && v3.len > 0 { return v3; }
+    }
+    return "";
+}
+
+fn ebml_pick_pair(
+    m_num: u16,
+    m_tot: u16,
+    bag:   const TagBag&,
+    k0:    const u8[:],
+    k1:    const u8[:],
+    k2:    const u8[:],
+) -> u16, u16 {
+    if m_num > 0 || m_tot > 0 { return m_num, m_tot; }
+    let s = ebml_pick_text("", bag, k0, k1, k2);
+    if s.len > 0 {
+        let a, b, _ = parse_u16_pair(s);
+        return a, b;
+    }
+    return 0, 0;
+}
+
+fn ebml_is_mapped_key(k: const u8[:]) -> bool {
+    return ascii_ieq(k, "TITLE") || ascii_ieq(k, "TIT2") || ascii_ieq(k, "INAM") || ascii_ieq(k, "©nam")
+        || ascii_ieq(k, "ARTIST") || ascii_ieq(k, "TPE1") || ascii_ieq(k, "IART") || ascii_ieq(k, "©ART")
+        || ascii_ieq(k, "ALBUM_ARTIST") || ascii_ieq(k, "ALBUMARTIST") || ascii_ieq(k, "ALBUM ARTIST") || ascii_ieq(k, "TPE2") || ascii_ieq(k, "aART")
+        || ascii_ieq(k, "ALBUM") || ascii_ieq(k, "TALB") || ascii_ieq(k, "IPRD") || ascii_ieq(k, "©alb")
+        || ascii_ieq(k, "DATE_RECORDED") || ascii_ieq(k, "DATE") || ascii_ieq(k, "YEAR") || ascii_ieq(k, "DATE_RELEASED") || ascii_ieq(k, "TDRC") || ascii_ieq(k, "TYER") || ascii_ieq(k, "©day")
+        || ascii_ieq(k, "GENRE") || ascii_ieq(k, "TCON") || ascii_ieq(k, "©gen")
+        || ascii_ieq(k, "COMMENT") || ascii_ieq(k, "DESCRIPTION") || ascii_ieq(k, "COMM") || ascii_ieq(k, "©cmt")
+        || ascii_ieq(k, "ENCODER") || ascii_ieq(k, "TENC") || ascii_ieq(k, "©too")
+        || ascii_ieq(k, "PART_NUMBER") || ascii_ieq(k, "TRACKNUMBER") || ascii_ieq(k, "TRACK") || ascii_ieq(k, "TRCK") || ascii_ieq(k, "trkn")
+        || ascii_ieq(k, "DISCNUMBER") || ascii_ieq(k, "TPOS") || ascii_ieq(k, "disk")
+        || ascii_ieq(k, "BPM") || ascii_ieq(k, "TBPM") || ascii_ieq(k, "tmpo");
+}
+
+fn ebml_write_id<B>(out: B&, id: u32) -> bool {
+    if id <= 0xFF {
+        guard out.cap - out.len >= 1 else { return false; }
+        out.push(id as! u8);
+        return true;
+    }
+    if id <= 0xFFFF { return write_u16be(out, id as! u16); }
+    if id <= 0xFFFFFF { return write_u24be(out, id); }
+    return write_u32be(out, id);
+}
+
+fn ebml_write_vint_size<B>(out: B&, sz: i64) -> bool {
+    guard sz >= 0 else { return false; }
+    if sz < 127 {
+        guard out.cap - out.len >= 1 else { return false; }
+        out.push((0x80 | sz) as! u8);
+        return true;
+    }
+    if sz < 16383 {
+        return write_u16be(out, (0x4000 | sz) as! u16);
+    }
+    guard sz < 0x0FFFFFFF else { return false; }
+    return write_u32be(out, (0x10000000 | sz) as! u32);
+}
+
+fn ebml_vint_size_len(sz: i64) -> i64 {
+    if sz < 127 { return 1; }
+    if sz < 16383 { return 2; }
+    return 4;
+}
+
+fn ebml_write_text_elem<B>(out: B&, id: u32, text: const u8[:]) -> bool {
+    guard ebml_write_id(out, id) else { return false; }
+    guard ebml_write_vint_size(out, text.len) else { return false; }
+    guard text.len <= out.cap - out.len else { return false; }
+    if text.len > 0 { out.append(text); }
+    return true;
+}
+
+fn ebml_write_simple_tag<B>(out: B&, name: const u8[:], val: const u8[:], wrote_any: bool&) -> bool {
+    guard name.len > 0 && val.len > 0 else { return true; }
+    let inner_len = 2 + ebml_vint_size_len(name.len) + name.len + 2 + ebml_vint_size_len(val.len) + val.len;
+    guard ebml_write_id(out, EBML_ID_SIMPLE_TAG) else { return false; }
+    guard ebml_write_vint_size(out, inner_len) else { return false; }
+    guard ebml_write_text_elem(out, EBML_ID_TAG_NAME, name) else { return false; }
+    guard ebml_write_text_elem(out, EBML_ID_TAG_STRING, val) else { return false; }
+    wrote_any = true;
+    return true;
+}
+
+checkfree fn ebml_patch_vint_be(buf: u8[:], off: i64, vw: i64, val: u64) -> bool {
+    guard vw >= 1 && vw <= EBML_MAX_SIZE_BYTES && off >= 0 && off <= buf.len else { return false; }
+    let end_off = off + vw;
+    guard end_off >= off && end_off <= buf.len else { return false; }
+    var vint = buf[off..end_off];
+    guard vint.len >= 1 else { return false; }
+    for &b, k in vint {
+        let shift = ((vw - 1 - k) * 8) as! u32;
+        b = ((val >> shift) & 0xFF) as! u8;
+    }
+    let marker: u8 = (0x80 >> ((vw - 1) as! u32)) as! u8;
+    vint[0] |= marker;
+    return true;
+}
+
+fn ebml_update_segment_size<B>(out: B&, base: i64, seg: EbmlElem, seg_end_out: i64) -> Status {
+    if seg.is_unknown_size {
+        return Status.Ok;
+    }
+    let payload_off = base + seg.payload_start;
+    let vint_off = base + seg.size_vint_off;
+    let vw = seg.size_vint_len;
+    guard payload_off >= 0 && seg_end_out >= payload_off && seg_end_out <= out.len else {
+        return Status.CorruptedData;
+    }
+    guard vw >= 1 && vw <= EBML_MAX_SIZE_BYTES else { return Status.CorruptedData; }
+    let new_sz: u64 = (seg_end_out - payload_off) as! u64;
+    let max_val: u64 = if vw == 8 {
+        0x00FF_FFFF_FFFF_FFFF
+    } else {
+        ((1 as u64) << ((7 * vw) as! u32)) - 1
+    };
+    if new_sz < max_val {
+        guard ebml_patch_vint_be(out[..], vint_off, vw, new_sz) else { return Status.CorruptedData; }
+        return Status.Ok;
+    }
+    let new_vw: i64 = if new_sz < 0x0FFFFFFF { 4 } else { 8 };
+    let grow = new_vw - vw;
+    guard grow > 0 && grow <= out.cap - out.len else { return Status.BufferTooSmall; }
+    let old_out_len = out.len;
+    out.resize(old_out_len + grow, 0);
+    let tail_len = old_out_len - payload_off;
+    for step in tail_len {
+        let j = tail_len - 1 - step;
+        let src_i = payload_off + j;
+        let dst_i = payload_off + grow + j;
+        guard src_i >= 0 && src_i < out.len && dst_i >= 0 && dst_i < out.len else {
+            return Status.CorruptedData;
+        }
+        out[dst_i] = out[src_i];
+    }
+    guard ebml_patch_vint_be(out[..], vint_off, new_vw, new_sz) else { return Status.CorruptedData; }
+    return Status.Ok;
+}
+
+// Rewrites Matroska/WebM metadata into `out`: copies `src`, voids existing `Tags` (and stale
+// `SeekHead` tag pointers and `CRC-32`), appends fresh `Tags`/`Tag`/`SimpleTag` elements,
+// and updates `Segment` VINT size when known-size.
+//
+// Example:
+//   let st = ebml_write_tags(mkv_bytes, bag, meta, WriteOpts { .. }, out);
+fn ebml_write_tags<B>(
+    src:  const u8[:],
+    bag:  const TagBag&,
+    meta: const TagMeta&,
+    opts: WriteOpts,
+    out:  B&,
+) -> Status {
+    let seg, seg_st = ebml_open_segment_elem(src);
+    guard seg_st.ok() else { return seg_st; }
+    if !seg.is_unknown_size {
+        guard seg.data_size <= EBML_MAX_I64_U64 && (seg.data_size as! i64) <= src.len - seg.payload_start else {
+            return Status.CorruptedData;
+        }
+    }
+
+    var vp = seg.payload_start;
+    while vp < seg.end {
+        let elem, est = ebml_next_element(src, vp, seg.end, EbmlBoundsMode.Nested);
+        guard est.ok() else { return est; }
+        if elem.id == EBML_ID_SEEK_HEAD {
+            let _, _, sh_st = ebml_validate_seek_head(src, elem);
+            guard sh_st.ok() else { return sh_st; }
+        } else if opts.strip_privacy && elem.id == EBML_ID_INFO {
+            var ip = elem.payload_start;
+            while ip < elem.end {
+                let ic, icst = ebml_next_element(src, ip, elem.end, EbmlBoundsMode.Nested);
+                guard icst.ok() else { return icst; }
+                ip = ic.end;
+            }
+        } else if opts.strip_privacy && elem.id == EBML_ID_TRACKS {
+            let _, tr_st = ebml_validate_tracks(src, elem);
+            guard tr_st.ok() else { return tr_st; }
+        }
+        if elem.is_unknown_size { break; }
+        vp = elem.end;
+    }
+
+    let base = out.len;
+    var committed = false;
+    defer if !committed {
+        out.resize(base);
+    }
+
+    guard seg.end >= 0 && seg.end <= src.len && seg.end <= out.cap - out.len else { return Status.BufferTooSmall; }
+    out.append(ebml_sub(src, 0, seg.end));
+
+    let seg_out_end = base + seg.end;
+    guard base >= 0 && base <= seg_out_end && seg_out_end <= out.len && seg_out_end - base == seg.end else {
+        return Status.CorruptedData;
+    }
+    var seg_buf = out[base..seg_out_end];
+
+    var p = seg.payload_start;
+    while p < seg.end {
+        let elem, _ = ebml_next_element(seg_buf, p, seg.end, EbmlBoundsMode.Nested);
+        let elem_end = elem.end;
+        if elem.id == EBML_ID_TAGS || elem.id == EBML_ID_CRC32 || (opts.strip_privacy && elem.id == EBML_ID_ATTACHMENTS) {
+            let vst = ebml_void_elem(seg_buf, elem);
+            guard vst.ok() else { return vst; }
+        } else if elem.id == EBML_ID_SEEK_HEAD {
+            let _, sh_st = ebml_strip_seek_head(seg_buf, elem, opts.strip_privacy);
+            guard sh_st.ok() else { return sh_st; }
+        } else if opts.strip_privacy && elem.id == EBML_ID_INFO {
+            let _, ist = ebml_strip_info_in_place(seg_buf, elem);
+            guard ist.ok() else { return ist; }
+        } else if opts.strip_privacy && elem.id == EBML_ID_TRACKS {
+            let _, tr_st = ebml_strip_tracks_in_place(seg_buf, elem);
+            guard tr_st.ok() else { return tr_st; }
+        }
+        if elem.is_unknown_size {
+            if elem.id == EBML_ID_CLUSTER {
+                let _, tst = ebml_scan_tail_tags(seg_buf, elem.payload_start, seg.end, opts.strip_privacy, true);
+                guard tst.ok() else { return tst; }
+            }
+            break;
+        }
+        p = elem_end;
+    }
+
+    let tags_start = out.len;
+    guard ebml_write_id(out, EBML_ID_TAGS) else { return Status.BufferTooSmall; }
+    let tags_sz_off = out.len;
+    guard write_u32be(out, 0) else { return Status.BufferTooSmall; }
+
+    guard ebml_write_id(out, EBML_ID_TAG) else { return Status.BufferTooSmall; }
+    let tag_sz_off = out.len;
+    guard write_u32be(out, 0) else { return Status.BufferTooSmall; }
+
+    // Empty Targets (0x63C0 + 1-byte VINT 0x80) per Matroska Tag schema.
+    guard ebml_write_id(out, EBML_ID_TARGETS) else { return Status.BufferTooSmall; }
+    guard ebml_write_vint_size(out, 0) else { return Status.BufferTooSmall; }
+
+    var wrote_any = false;
+    let s_title = ebml_pick_text(meta.title_slice(), bag, "TITLE", "TIT2", "INAM", "©nam");
+    let s_art = ebml_pick_text(meta.artist_slice(), bag, "ARTIST", "TPE1", "IART", "©ART");
+    let s_aart = ebml_pick_text(meta.album_artist_slice(), bag, "ALBUM_ARTIST", "ALBUMARTIST", "ALBUM ARTIST", "TPE2");
+    let s_alb = ebml_pick_text(meta.album_slice(), bag, "ALBUM", "TALB", "IPRD", "©alb");
+    let s_year = ebml_pick_text(meta.year_slice(), bag, "DATE_RECORDED", "DATE", "YEAR", "DATE_RELEASED");
+    let s_gen = ebml_pick_text(meta.genre_slice(), bag, "GENRE", "TCON", "©gen");
+    let s_cmt = ebml_pick_text(meta.comment_slice(), bag, "COMMENT", "DESCRIPTION", "COMM", "©cmt");
+    let s_enc = ebml_pick_text(meta.encoder_slice(), bag, "ENCODER", "TENC", "©too");
+
+    guard ebml_write_simple_tag(out, "TITLE", s_title, wrote_any) else { return Status.BufferTooSmall; }
+    guard ebml_write_simple_tag(out, "ARTIST", s_art, wrote_any) else { return Status.BufferTooSmall; }
+    guard ebml_write_simple_tag(out, "ALBUM_ARTIST", s_aart, wrote_any) else { return Status.BufferTooSmall; }
+    guard ebml_write_simple_tag(out, "ALBUM", s_alb, wrote_any) else { return Status.BufferTooSmall; }
+    guard ebml_write_simple_tag(out, "DATE_RECORDED", s_year, wrote_any) else { return Status.BufferTooSmall; }
+    guard ebml_write_simple_tag(out, "GENRE", s_gen, wrote_any) else { return Status.BufferTooSmall; }
+    guard ebml_write_simple_tag(out, "COMMENT", s_cmt, wrote_any) else { return Status.BufferTooSmall; }
+    guard ebml_write_simple_tag(out, "ENCODER", s_enc, wrote_any) else { return Status.BufferTooSmall; }
+
+    let tn, tt = ebml_pick_pair(meta.track_num, meta.track_total, bag, "PART_NUMBER", "TRACKNUMBER", "TRCK");
+    if tn > 0 || tt > 0 {
+        var tbuf: u8[..32] = [];
+        let _ = format_u16_pair(tbuf, tn, tt);
+        guard ebml_write_simple_tag(out, "PART_NUMBER", tbuf[..], wrote_any) else { return Status.BufferTooSmall; }
+    }
+    let dn, dt = ebml_pick_pair(meta.disc_num, meta.disc_total, bag, "DISCNUMBER", "TPOS", "");
+    if dn > 0 || dt > 0 {
+        var dbuf: u8[..32] = [];
+        let _ = format_u16_pair(dbuf, dn, dt);
+        guard ebml_write_simple_tag(out, "DISCNUMBER", dbuf[..], wrote_any) else { return Status.BufferTooSmall; }
+    }
+    let bpm, _ = ebml_pick_pair(meta.bpm, 0, bag, "BPM", "TBPM", "tmpo");
+    if bpm > 0 {
+        var bbuf: u8[..32] = [];
+        let _ = push_u16_dec(bbuf, bpm);
+        guard ebml_write_simple_tag(out, "BPM", bbuf[..], wrote_any) else { return Status.BufferTooSmall; }
+    }
+    if opts.preserve_unknown && !opts.strip_privacy {
+        for i in bag.count() {
+            let k = bag.key_at(i);
+            let v = bag.val_at(i);
+            if v.len == 0 || ebml_is_mapped_key(k) { continue; }
+            if ascii_ieq(k, "WritingApp") || ascii_ieq(k, "MuxingApp") { continue; }
+            guard ebml_write_simple_tag(out, k, v, wrote_any) else { return Status.BufferTooSmall; }
+        }
+    }
+
+    if !wrote_any {
+        out.resize(tags_start);
+    } else {
+        let tag_plen = out.len - (tag_sz_off + 4);
+        let tags_plen = out.len - (tags_sz_off + 4);
+        guard tag_plen >= 0 && tags_plen >= 0 && tags_plen < 0x0FFFFFFF else { return Status.UnsupportedFormat; }
+        guard patch_u32be(out[..], tag_sz_off, (0x10000000 | tag_plen) as! u32) else { return Status.CorruptedData; }
+        guard patch_u32be(out[..], tags_sz_off, (0x10000000 | tags_plen) as! u32) else { return Status.CorruptedData; }
+    }
+
+    let ust = ebml_update_segment_size(out, base, seg, out.len);
+    guard ust.ok() else { return ust; }
+
+    if seg.end >= 0 && seg.end < src.len {
+        let tail_len = src.len - seg.end;
+        guard tail_len <= out.cap - out.len else { return Status.BufferTooSmall; }
+        out.append(ebml_sub(src, seg.end, src.len));
+    }
+
+    committed = true;
     return Status.Ok;
 }

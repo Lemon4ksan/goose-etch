@@ -621,6 +621,12 @@ fn test_ogg_rewrite_opus_and_vorbis() {
     ).ok());
     assert(verify_all_ogg_pages(huge_ogg[..], 0x10203040) == 5); // BOS(0), OpusTags(1,2), aud1(3), aud2(4)
 
+    let hp0, _ = etch::ogg_next_page(huge_ogg[..], 0);
+    let hp1, _ = etch::ogg_next_page(huge_ogg[..], hp0.offset + hp0.total_len);
+    let hp2, _ = etch::ogg_next_page(huge_ogg[..], hp1.offset + hp1.total_len);
+    assert(hp1.granule_pos == 0xFFFFFFFFFFFFFFFF && (hp1.flags & etch::OGG_FLAG_CONTINUED) == 0);
+    assert(hp2.granule_pos == 0 && (hp2.flags & etch::OGG_FLAG_CONTINUED) != 0);
+
     var huge_cov: u8[..50000] = [];
     assert(etch::ogg_read_into(huge_ogg[..], rt_bag, rt_meta, huge_cov).ok());
     assert(rt_meta.title_slice() == "RewrittenOpus" && huge_cov[..] == huge_jpg[..]);
@@ -835,6 +841,188 @@ fn test_ogg_flac_rewrite_and_lacing() {
     assert(ok_v && got_v.len == 219);
 }
 
+fn test_multivalue_secondary_pic_and_ogg_granules() {
+    // 1. Multi-value Vorbis comments retain all values in TagBag while TagMeta keeps first.
+    var vc: u8[..512] = [];
+    push_u32le(vc, 15);
+    vc.append("orig-vendor-1.0");
+    push_u32le(vc, 5);
+    append_vc_entry(vc, "TITLE=MultiTrack");
+    append_vc_entry(vc, "ARTIST=First Artist");
+    append_vc_entry(vc, "ARTIST=Second Artist");
+    append_vc_entry(vc, "GENRE=Electronic");
+    append_vc_entry(vc, "GENRE=Ambient");
+
+    var bag = etch::TagBag { .. };
+    var meta = etch::TagMeta { .. };
+    var cov: u8[..128] = [];
+    assert(etch::flac_parse_vorbis_comment(vc[..], bag, meta, cov).ok());
+    assert(meta.artist_slice() == "First Artist");
+    assert(meta.genre_slice() == "Electronic");
+    assert(bag.count_key("ARTIST") == 2);
+    let a0, ok_a0 = bag.get_text_nth("ARTIST", 0);
+    let a1, ok_a1 = bag.get_text_nth("ARTIST", 1);
+    assert(ok_a0 && a0 == "First Artist");
+    assert(ok_a1 && a1 == "Second Artist");
+    assert(bag.count_key("GENRE") == 2);
+    let g0, ok_g0 = bag.get_text_nth("GENRE", 0);
+    let g1, ok_g1 = bag.get_text_nth("GENRE", 1);
+    assert(ok_g0 && g0 == "Electronic");
+    assert(ok_g1 && g1 == "Ambient");
+
+    // 2. Secondary FLAC PICTURE (PIC_BACK_COVER) + original vendor string preserved on rewrite.
+    let old_front = make_png_stub();
+    let back_jpg = make_jpeg_stub();
+    var new_front: u8[20] = [0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3, 4, 5, 6, 7, 8, 'I', 'E', 'N', 'D'];
+
+    var front_blk: u8[..128] = [];
+    var back_blk:  u8[..128] = [];
+    assert(etch::flac_build_picture(etch::PIC_FRONT_COVER, etch::PictureMime.Png, old_front[..], front_blk).ok());
+    assert(etch::flac_build_picture(etch::PIC_BACK_COVER, etch::PictureMime.Jpeg, back_jpg[..], back_blk).ok());
+
+    var flac: u8[..2048] = [];
+    flac.append("fLaC");
+    flac.push(etch::FLAC_BLK_STREAMINFO);
+    push_u24be(flac, 34);
+    let si = make_streaminfo(0x0B, 0xB8, 0x03, 0x70, 96000);
+    flac.append(si[..]);
+
+    flac.push(etch::FLAC_BLK_VORBIS_COMMENT);
+    push_u24be(flac, vc.len as! u32);
+    flac.append(vc[..]);
+
+    flac.push(etch::FLAC_BLK_PICTURE);
+    push_u24be(flac, front_blk.len as! u32);
+    flac.append(front_blk[..]);
+
+    flac.push(etch::FLAC_BLK_PICTURE);
+    push_u24be(flac, back_blk.len as! u32);
+    flac.append(back_blk[..]);
+
+    flac.push(etch::FLAC_BLK_PADDING | 0x80);
+    push_u24be(flac, 128);
+    for _ in 128 {
+        flac.push(0);
+    }
+    const aud: u8[4] = [0xFF, 0xF8, 0x44, 0x55];
+    flac.append(aud[..]);
+
+    var out_keep: u8[..4096] = [];
+    let empty_meta = etch::TagMeta { .. };
+    assert(etch::flac_rewrite_metadata(
+        flac[..],
+        bag,
+        empty_meta,
+        etch::PictureMime.Png,
+        new_front[..],
+        etch::WriteOpts { .. },
+        out_keep,
+    ).ok());
+
+    var rt_bag = etch::TagBag { .. };
+    var rt_meta = etch::TagMeta { .. };
+    var rt_cov: u8[..128] = [];
+    assert(etch::flac_read_into(out_keep[..], rt_bag, rt_meta, rt_cov).ok());
+    assert(rt_meta.artist_slice() == "First Artist");
+    assert(rt_bag.count_key("ARTIST") == 2);
+    let rta1, ok_rta1 = rt_bag.get_text_nth("ARTIST", 1);
+    assert(ok_rta1 && rta1 == "Second Artist");
+    assert(rt_meta.has_picture && rt_cov[..] == new_front[..]);
+    assert(rt_bag.pic_count() == 2);
+    let p0, ok_p0 = rt_bag.pic_at(0);
+    let p1, ok_p1 = rt_bag.pic_at(1);
+    assert(ok_p0 && p0.pic_type == etch::PIC_FRONT_COVER && p0.data_len == new_front.len);
+    assert(ok_p1 && p1.pic_type == etch::PIC_BACK_COVER && p1.data_len == back_jpg.len);
+    assert(out_keep[p1.data_off..p1.data_off + p1.data_len] == back_jpg[..]);
+    // Original Vorbis vendor string preserved at byte 46 (after STREAMINFO=42 + VC hdr=4).
+    let vlen_keep, ok_vlk = etch::read_u32le(out_keep[..], 46);
+    assert(ok_vlk && vlen_keep == 15 && out_keep[50..65] == "orig-vendor-1.0");
+
+    // strip_privacy strips secondary PICTURE blocks and resets vendor to goose-etch.
+    var out_strip: u8[..4096] = [];
+    assert(etch::flac_rewrite_metadata(
+        flac[..],
+        bag,
+        empty_meta,
+        etch::PictureMime.None,
+        "",
+        etch::WriteOpts { strip_privacy: true, .. },
+        out_strip,
+    ).ok());
+    assert(etch::flac_read_into(out_strip[..], rt_bag, rt_meta, rt_cov).ok());
+    assert(!rt_meta.has_picture && rt_bag.pic_count() == 0);
+    let vlen_strip, ok_vls = etch::read_u32le(out_strip[..], 46);
+    assert(ok_vls && vlen_strip == 10 && out_strip[50..60] == "goose-etch");
+
+    // 3. >130 KiB (3-page) Ogg comment packet: intermediate continuation page has granule 0xFFFFFFFFFFFFFFFF.
+    var ogg_src: u8[..512] = [];
+    let oh = build_opus_head(2);
+    append_ogg_page(ogg_src, etch::OGG_FLAG_BOS, 0, 0x22334455, 0, oh[..]);
+
+    var tiny_vc: u8[..64] = [];
+    tiny_vc.append("OpusTags");
+    push_u32le(tiny_vc, 0);
+    push_u32le(tiny_vc, 0);
+    const pkt_a: u8[4] = [0xAA, 0xBB, 0xCC, 0xDD];
+    const pkt_b: u8[4] = [0x11, 0x22, 0x33, 0x44];
+
+    // Pack OpusTags + 2 remainder packets on page 1 with granule_pos = 1920 to test remainder granule tracking.
+    let p1_off = ogg_src.len;
+    ogg_src.append("OggS\x00\x00");
+    push_u64le(ogg_src, 1920);
+    push_u32le(ogg_src, 0x22334455);
+    push_u32le(ogg_src, 1);
+    push_u32le(ogg_src, 0);
+    ogg_src.push(3);
+    ogg_src.push(tiny_vc.len as! u8);
+    ogg_src.push(pkt_a.len as! u8);
+    ogg_src.push(pkt_b.len as! u8);
+    ogg_src.append(tiny_vc[..]);
+    ogg_src.append(pkt_a[..]);
+    ogg_src.append(pkt_b[..]);
+    assert(etch::ogg_write_page_crc(ogg_src[p1_off..ogg_src.len]));
+
+    const tail_aud: u8[4] = [0x55, 0x66, 0x77, 0x88];
+    append_ogg_page(ogg_src, etch::OGG_FLAG_EOS, 3840, 0x22334455, 2, tail_aud[..]);
+
+    var mega_jpg: u8[..100000] = [];
+    mega_jpg.append(make_jpeg_stub()[..]);
+    for _ in 99988 {
+        mega_jpg.push(0x7E);
+    }
+    var mega_ogg: u8[..145000] = [];
+    assert(etch::ogg_rewrite_comments(
+        ogg_src[..],
+        bag,
+        empty_meta,
+        etch::PictureMime.Jpeg,
+        mega_jpg[..],
+        etch::WriteOpts { .. },
+        mega_ogg,
+    ).ok());
+
+    // Pages: BOS(0), OpusTags(1, 2, 3), rem_a(4), rem_b(5), tail_aud(6) = 7 pages.
+    assert(verify_all_ogg_pages(mega_ogg[..], 0x22334455) == 7);
+    let mp0, _ = etch::ogg_next_page(mega_ogg[..], 0);
+    let mp1, _ = etch::ogg_next_page(mega_ogg[..], mp0.offset + mp0.total_len);
+    let mp2, _ = etch::ogg_next_page(mega_ogg[..], mp1.offset + mp1.total_len);
+    let mp3, _ = etch::ogg_next_page(mega_ogg[..], mp2.offset + mp2.total_len);
+    let mp4, _ = etch::ogg_next_page(mega_ogg[..], mp3.offset + mp3.total_len);
+    let mp5, _ = etch::ogg_next_page(mega_ogg[..], mp4.offset + mp4.total_len);
+    let mp6, _ = etch::ogg_next_page(mega_ogg[..], mp5.offset + mp5.total_len);
+
+    assert(mp1.granule_pos == 0xFFFFFFFFFFFFFFFF && (mp1.flags & etch::OGG_FLAG_CONTINUED) == 0);
+    assert(mp2.granule_pos == 0xFFFFFFFFFFFFFFFF && (mp2.flags & etch::OGG_FLAG_CONTINUED) != 0);
+    assert(mp3.granule_pos == 0 && (mp3.flags & etch::OGG_FLAG_CONTINUED) != 0);
+    assert(mp4.granule_pos == 0xFFFFFFFFFFFFFFFF);
+    assert(mp5.granule_pos == 1920);
+    assert(mp6.granule_pos == 3840 && (mp6.flags & etch::OGG_FLAG_EOS) != 0);
+
+    var mega_cov: u8[..100000] = [];
+    assert(etch::ogg_read_into(mega_ogg[..], rt_bag, rt_meta, mega_cov).ok());
+    assert(rt_bag.count_key("ARTIST") == 2 && mega_cov[..] == mega_jpg[..]);
+}
+
 fn main() {
     test_vorbis_comment_and_picture();
     test_flac_read_truncated_and_rewrite();
@@ -844,5 +1032,6 @@ fn main() {
     test_ogg_rewrite_opus_and_vorbis();
     test_ogg_vorbis_setup_and_rollback();
     test_ogg_flac_rewrite_and_lacing();
+    test_multivalue_secondary_pic_and_ogg_granules();
     print("flac ogg tests ok\n");
 }

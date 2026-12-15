@@ -45,6 +45,12 @@ enum ContainerKind {
     Png,
     Webp,
     Tiff,
+    Aiff,
+    Ape,
+    Asf,
+    Gif,
+    Svg,
+    Jxl,
 }
 
 // Embedded cover art or image MIME classification.

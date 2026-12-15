@@ -192,6 +192,16 @@ checkfree fn trim_ascii_nul(s: const u8[:]) -> const u8[:] {
     return before_nul[start..end];
 }
 
+// Returns true when `s` contains any non-ASCII byte (>= 0x80).
+checkfree fn has_non_ascii(s: const u8[:]) -> bool {
+    for b in s {
+        if b >= 0x80 {
+            return true;
+        }
+    }
+    return false;
+}
+
 // Returns true when `buf` starts with `prefix`.
 checkfree fn has_prefix(buf: const u8[:], prefix: const u8[:]) -> bool {
     guard buf.len >= prefix.len else { return false; }
@@ -938,7 +948,7 @@ fn b64_encode<B>(src: const u8[:], out: B&) -> bool {
     let full_groups = src.len / 3;
     for g in full_groups {
         let base = g * 3;
-        guard base >= 0 && base + 2 < src.len else { return false; }
+        guard base >= 0 && src.len >= 3 && base <= src.len - 3 else { return false; }
         let a = src[base];
         let b = src[base + 1];
         let c = src[base + 2];
@@ -957,7 +967,7 @@ fn b64_encode<B>(src: const u8[:], out: B&) -> bool {
         out.push('=');
         out.push('=');
     } else if rem == 2 {
-        guard rem_off >= 0 && rem_off + 1 < src.len else { return false; }
+        guard rem_off >= 0 && src.len >= 2 && rem_off <= src.len - 2 else { return false; }
         let a = src[rem_off];
         let b = src[rem_off + 1];
         out.push(b64_symbol(a >> 2));

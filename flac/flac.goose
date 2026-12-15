@@ -97,9 +97,18 @@ fn flac_apply_vorbis_kv(
 ) {
     var scratch: u8[..1024] = [];
     let val = flac_normalize_text_slice(raw, scratch);
-    let existing, has_key = bag.get_text(key);
-    if !has_key || (existing.len == 0 && val.len > 0) {
-        let _ = bag.set_text(key, val);
+    if val.len > 0 {
+        let existing, has_key = bag.get_text(key);
+        if has_key && existing.len == 0 {
+            let _ = bag.set_text(key, val);
+        } else {
+            let _ = bag.add_text(key, val);
+        }
+    } else {
+        let _, has_key = bag.get_text(key);
+        if !has_key {
+            let _ = bag.add_text(key, val);
+        }
     }
     if val.len == 0 {
         return;
@@ -1073,7 +1082,17 @@ struct FlacLayout {
     replaceable_len: i64 = 0,
 }
 
-fn flac_scan_layout(src: const u8[:], preserve_unknown: bool) -> FlacLayout, Status {
+fn flac_is_secondary_picture_block(blk: const u8[:]) -> bool {
+    guard blk.len >= 4 else { return false; }
+    let pic_type, ok = read_u32be(blk, 0);
+    return ok && pic_type != PIC_FRONT_COVER;
+}
+
+fn flac_scan_layout(
+    src:                    const u8[:],
+    preserve_unknown:       bool,
+    preserve_secondary_pic: bool = false,
+) -> FlacLayout, Status {
     if src.len < FLAC_MAGIC.len {
         if src.len > 0 && src != FLAC_MAGIC[..src.len] {
             return FlacLayout { .. }, Status.InvalidFormat;
@@ -1109,15 +1128,23 @@ fn flac_scan_layout(src: const u8[:], preserve_unknown: bool) -> FlacLayout, Sta
         guard btype != FLAC_BLK_INVALID && blen >= 0 else { return FlacLayout { .. }, Status.CorruptedData; }
         guard blen <= src.len - p_start else { return FlacLayout { .. }, Status.NeedMore; }
 
+        let p_end = p_start + blen;
+        guard p_end >= p_start && p_end <= src.len else { return FlacLayout { .. }, Status.NeedMore; }
         let total_blk = FLAC_BLK_HEADER_LEN + blen;
-        if btype == FLAC_BLK_VORBIS_COMMENT || btype == FLAC_BLK_PICTURE || btype == FLAC_BLK_PADDING {
+        if btype == FLAC_BLK_VORBIS_COMMENT || btype == FLAC_BLK_PADDING {
             replaceable += total_blk;
+        } else if btype == FLAC_BLK_PICTURE {
+            if preserve_secondary_pic && flac_is_secondary_picture_block(src[p_start..p_end]) {
+                preserved += total_blk;
+            } else {
+                replaceable += total_blk;
+            }
         } else if preserve_unknown {
             preserved += total_blk;
         } else {
             replaceable += total_blk;
         }
-        pos = p_start + blen;
+        pos = p_end;
         if is_last {
             return FlacLayout {
                 audio_start:     pos,
@@ -1138,7 +1165,7 @@ fn flac_plan_in_place(
     new_pic_blk_len:     i64,
 ) -> bool, i64, i64 {
     guard new_comment_blk_len >= 0 && new_pic_blk_len >= 0 else { return false, 0, 0; }
-    let layout, st = flac_scan_layout(src, true);
+    let layout, st = flac_scan_layout(src, true, true);
     guard st.ok() else { return false, 0, 0; }
 
     let avail = layout.replaceable_len;
@@ -1148,9 +1175,15 @@ fn flac_plan_in_place(
     return fits, FLAC_META_START, avail;
 }
 
-fn flac_copy_preserved_blocks<B>(
+enum FlacCopyMode {
+    UnknownBlocks,
+    SecondaryPictures,
+}
+
+fn flac_copy_blocks<B>(
     src:          const u8[:],
     audio_start:  i64,
+    mode:         FlacCopyMode,
     out:          B&,
     last_hdr_off: i64&,
 ) -> bool {
@@ -1163,12 +1196,20 @@ fn flac_copy_preserved_blocks<B>(
         let blen: i64 = blen_u32;
         let total_blk = FLAC_BLK_HEADER_LEN + blen;
         let tail_len = 3 + blen;
+        let p_start = pos + FLAC_BLK_HEADER_LEN;
+        let p_end = p_start + blen;
         let rest = meta_src[pos + 1..];
-        guard blen >= 0 && tail_len <= rest.len else { return false; }
-        if btype != FLAC_BLK_VORBIS_COMMENT
-            && btype != FLAC_BLK_PICTURE
-            && btype != FLAC_BLK_PADDING
-        {
+        guard blen >= 0 && tail_len <= rest.len && p_end >= p_start && p_end <= meta_src.len else {
+            return false;
+        }
+        let keep = match mode {
+            UnknownBlocks => btype != FLAC_BLK_VORBIS_COMMENT
+                && btype != FLAC_BLK_PICTURE
+                && btype != FLAC_BLK_PADDING,
+            SecondaryPictures => btype == FLAC_BLK_PICTURE
+                && flac_is_secondary_picture_block(meta_src[p_start..p_end]),
+        };
+        if keep {
             guard out.cap - out.len >= total_blk else { return false; }
             last_hdr_off = out.len;
             out.push(btype);
@@ -1177,6 +1218,32 @@ fn flac_copy_preserved_blocks<B>(
         pos += total_blk;
     }
     return pos == meta_src.len;
+}
+
+fn flac_extract_vendor(src: const u8[:], audio_start: i64) -> const u8[:] {
+    guard audio_start >= FLAC_META_START && audio_start <= src.len else { return ""; }
+    let meta_src = src[..audio_start];
+    var pos = FLAC_META_START;
+    while pos >= 0 && pos <= meta_src.len - FLAC_BLK_HEADER_LEN {
+        let btype = meta_src[pos] & FLAC_TYPE_MASK;
+        let blen_u32, _ = read_u24be(meta_src, pos + 1);
+        let blen: i64 = blen_u32;
+        let p_start = pos + FLAC_BLK_HEADER_LEN;
+        let p_end = p_start + blen;
+        guard blen >= 0 && p_end >= p_start && p_end <= meta_src.len else { return ""; }
+        if btype == FLAC_BLK_VORBIS_COMMENT && blen >= 4 {
+            let blk = meta_src[p_start..p_end];
+            let vlen_u32, ok = read_u32le(blk, 0);
+            let vlen: i64 = vlen_u32;
+            let v_end = 4 + vlen;
+            if ok && vlen > 0 && v_end >= 4 && v_end <= blk.len {
+                return blk[4..v_end];
+            }
+            return "";
+        }
+        pos = p_end;
+    }
+    return "";
 }
 
 // Rebuilds a native FLAC file into `out` preserving `STREAMINFO` and audio frames bit-exact,
@@ -1194,12 +1261,16 @@ fn flac_rewrite_metadata<B>(
     opts:        WriteOpts,
     out:         B&,
 ) -> Status {
-    let layout, scan_st = flac_scan_layout(src, opts.preserve_unknown);
+    let preserve_extra = opts.preserve_unknown && !opts.strip_privacy;
+    let layout, scan_st = flac_scan_layout(src, opts.preserve_unknown, preserve_extra);
     guard scan_st.ok() else { return scan_st; }
     let audio_start = layout.audio_start;
     guard src.len >= FLAC_META_START && audio_start >= FLAC_META_START && audio_start <= src.len else {
         return Status.CorruptedData;
     }
+
+    let orig_vendor = if preserve_extra { flac_extract_vendor(src, audio_start) } else { "" };
+    let vendor = if orig_vendor.len > 0 { orig_vendor } else { FLAC_DEFAULT_VENDOR };
 
     let saved = out.len;
     var committed = false;
@@ -1214,7 +1285,7 @@ fn flac_rewrite_metadata<B>(
     out.append(src[FLAC_MAGIC_LEN + 1..FLAC_META_START]);
 
     if opts.preserve_unknown && layout.preserved_len > 0 {
-        guard flac_copy_preserved_blocks(src, audio_start, out, last_hdr_off) else {
+        guard flac_copy_blocks(src, audio_start, FlacCopyMode.UnknownBlocks, out, last_hdr_off) else {
             return Status.BufferTooSmall;
         }
     }
@@ -1224,7 +1295,7 @@ fn flac_rewrite_metadata<B>(
     out.push(FLAC_BLK_VORBIS_COMMENT);
     guard write_u24be(out, 0) else { return Status.BufferTooSmall; }
     let vc_start = out.len;
-    let vc_st = flac_build_vorbis_comment(bag, meta, PictureMime.None, "", out);
+    let vc_st = flac_build_vorbis_comment(bag, meta, PictureMime.None, "", out, vendor);
     guard vc_st.ok() else { return vc_st; }
     let vc_len = out.len - vc_start;
     guard vc_len <= FLAC_MAX_BLK_LEN else { return Status.UnsupportedFormat; }
@@ -1245,6 +1316,12 @@ fn flac_rewrite_metadata<B>(
             return Status.BufferTooSmall;
         }
         last_hdr_off = pic_hdr_off;
+    }
+
+    if preserve_extra && layout.preserved_len > 0 {
+        guard flac_copy_blocks(src, audio_start, FlacCopyMode.SecondaryPictures, out, last_hdr_off) else {
+            return Status.BufferTooSmall;
+        }
     }
 
     let var_written = out.len - (saved + FLAC_META_START + layout.preserved_len);

@@ -8,9 +8,9 @@ import std;
 import core.types;
 import core.encoding;
 
-const BAG_MAX_FIELDS: i64 = 64;
-const BAG_ARENA_CAP:  i64 = 12288;
-const BAG_MAX_PICS:   i64 = 8;
+const BAG_MAX_FIELDS: i64 = 128;
+const BAG_ARENA_CAP:  i64 = 24576;
+const BAG_MAX_PICS:   i64 = 16;
 
 // Arena index span for one key/value field stored inside `TagBag`.
 struct Field {
@@ -30,11 +30,12 @@ struct PicMeta {
     data_len: i64         = 0,
 }
 
-// Bounded zero-heap tag collection (~13 KiB) holding up to 64 key/value fields and 8 pictures.
+// Bounded zero-heap tag collection (~26 KiB) holding up to 128 key/value fields and 16 pictures.
 root struct TagBag {
-    fields: Field[..64]  = [],
-    arena:  u8[..12288]  = [],
-    pics:   PicMeta[..8] = [],
+    fields:    Field[..128]  = [],
+    arena:     u8[..24576]   = [],
+    pics:      PicMeta[..16] = [],
+    truncated: bool          = false,
 }
 
 // Removes all text fields and pictures from `bag`.
@@ -42,6 +43,7 @@ inline fn clear(bag: TagBag&) {
     bag.fields.clear();
     bag.arena.clear();
     bag.pics.clear();
+    bag.truncated = false;
 }
 
 // Removes all picture entries from `bag` while keeping text fields intact.
@@ -99,6 +101,32 @@ fn get_text(bag: const TagBag&, key: const u8[:]) -> const u8[:], bool {
     let idx, found = bag_find_key(bag, key);
     guard found else { return "", false; }
     return bag.val_at(idx), true;
+}
+
+// Returns the number of fields matching `key` case-insensitively.
+fn count_key(bag: const TagBag&, key: const u8[:]) -> i64 {
+    var n: i64 = 0;
+    for i in bag.fields.len {
+        if ascii_ieq(bag.key_at(i), key) {
+            n += 1;
+        }
+    }
+    return n;
+}
+
+// Returns the `nth` (0-based) value matching `key` case-insensitively, or `("", false)`.
+fn get_text_nth(bag: const TagBag&, key: const u8[:], nth: i64) -> const u8[:], bool {
+    guard nth >= 0 else { return "", false; }
+    var seen: i64 = 0;
+    for i in bag.fields.len {
+        if ascii_ieq(bag.key_at(i), key) {
+            if seen == nth {
+                return bag.val_at(i), true;
+            }
+            seen += 1;
+        }
+    }
+    return "", false;
 }
 
 fn bag_replace_val(bag: TagBag&, idx: i64, val: const u8[:]) -> bool {
@@ -159,13 +187,11 @@ fn bag_replace_val(bag: TagBag&, idx: i64, val: const u8[:]) -> bool {
     return true;
 }
 
-// Inserts or updates `key` (case-insensitively) with `val` inside `bag`.
-// Transactionally rolls back via `defer` and returns `false` on empty key or capacity overflow.
-fn set_text(bag: TagBag&, key: const u8[:], val: const u8[:]) -> bool {
-    guard key.len > 0 && key.len <= 65535 && val.len <= 65535 else { return false; }
-    let idx, found = bag_find_key(bag, key);
-    if found {
-        return bag_replace_val(bag, idx, val);
+fn bag_append_field(bag: TagBag&, key: const u8[:], val: const u8[:]) -> bool {
+    guard key.len > 0 else { return false; }
+    guard key.len <= 65535 && val.len <= 65535 else {
+        bag.truncated = true;
+        return false;
     }
 
     let saved_fields = bag.fields.len;
@@ -176,8 +202,14 @@ fn set_text(bag: TagBag&, key: const u8[:], val: const u8[:]) -> bool {
         bag.arena.resize(saved_arena);
     }
 
-    guard bag.fields.len < bag.fields.cap else { return false; }
-    guard key.len + val.len <= bag.arena.cap - bag.arena.len else { return false; }
+    guard bag.fields.len < bag.fields.cap else {
+        bag.truncated = true;
+        return false;
+    }
+    guard key.len + val.len <= bag.arena.cap - bag.arena.len else {
+        bag.truncated = true;
+        return false;
+    }
 
     let k_off: u16 = bag.arena.len as! u16;
     bag.arena.append(key);
@@ -191,6 +223,31 @@ fn set_text(bag: TagBag&, key: const u8[:], val: const u8[:]) -> bool {
     });
     committed = true;
     return true;
+}
+
+// Inserts or updates `key` (case-insensitively) with `val` inside `bag`.
+// Transactionally rolls back via `defer` and sets `bag.truncated` on capacity overflow.
+fn set_text(bag: TagBag&, key: const u8[:], val: const u8[:]) -> bool {
+    guard key.len > 0 else { return false; }
+    guard key.len <= 65535 && val.len <= 65535 else {
+        bag.truncated = true;
+        return false;
+    }
+    let idx, found = bag_find_key(bag, key);
+    if found {
+        if !bag_replace_val(bag, idx, val) {
+            bag.truncated = true;
+            return false;
+        }
+        return true;
+    }
+    return bag_append_field(bag, key, val);
+}
+
+// Appends `(key, val)` without overwriting existing entries for `key`.
+// Transactionally rolls back via `defer` and sets `bag.truncated` on capacity overflow.
+fn add_text(bag: TagBag&, key: const u8[:], val: const u8[:]) -> bool {
+    return bag_append_field(bag, key, val);
 }
 
 // Removes `key` (case-insensitively) from `bag`, compacting remaining fields in place.
@@ -229,7 +286,7 @@ fn remove_key(bag: TagBag&, key: const u8[:]) -> bool {
     return true;
 }
 
-// Appends a picture metadata descriptor to `bag`, rolling back via `defer` on overflow.
+// Appends a picture metadata descriptor to `bag`, rolling back via `defer` and setting `bag.truncated` on overflow.
 fn set_picture(bag: TagBag&, pic: PicMeta) -> bool {
     guard pic.data_off >= 0 && pic.data_len >= 0 else { return false; }
     let saved_pics = bag.pics.len;
@@ -237,7 +294,10 @@ fn set_picture(bag: TagBag&, pic: PicMeta) -> bool {
     defer if !committed {
         bag.pics.resize(saved_pics);
     }
-    guard bag.pics.len < bag.pics.cap else { return false; }
+    guard bag.pics.len < bag.pics.cap else {
+        bag.truncated = true;
+        return false;
+    }
     bag.pics.push(pic);
     committed = true;
     return true;

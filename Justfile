@@ -89,3 +89,6 @@ fuzz mode="debug" max_iters="2048" *args:
 
 oracle *args:
     python tools/diff_oracle.py {{ args }}
+
+wasm32 *args:
+    python tools/verify_wasm32.py {{ args }}

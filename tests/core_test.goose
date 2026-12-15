@@ -6,6 +6,7 @@
 // CHECK: core tests ok
 import std;
 import etch from "..";
+import etch.core.inflate;
 
 fn test_types_and_meta() {
     assert(etch::Status.Ok.ok());
@@ -91,6 +92,14 @@ fn test_types_and_meta() {
 
     m.clear();
     assert(!m.found && !m.has_picture && m.title_len == 0 && m.width == 0 && m.duration_ms == 0);
+
+    // New ContainerKind variants.
+    assert(etch::ContainerKind.Aiff != etch::ContainerKind.Unknown);
+    assert(etch::ContainerKind.Ape != etch::ContainerKind.Aiff);
+    assert(etch::ContainerKind.Asf != etch::ContainerKind.Ape);
+    assert(etch::ContainerKind.Gif != etch::ContainerKind.Asf);
+    assert(etch::ContainerKind.Svg != etch::ContainerKind.Gif);
+    assert(etch::ContainerKind.Jxl != etch::ContainerKind.Svg);
 }
 
 fn test_utf8_and_latin1() {
@@ -237,6 +246,11 @@ fn test_ascii_and_synchsafe() {
     assert(etch::ascii_ieq("metadata_block_picture", "METADATA_BLOCK_PICTURE"));
     assert(!etch::ascii_ieq("TIT2", "TIT"));
     assert(!etch::ascii_ieq("TIT2", "TIT3"));
+
+    assert(!etch::has_non_ascii(""));
+    assert(!etch::has_non_ascii("Hello, World! ~0123"));
+    assert(etch::has_non_ascii("Café"));
+    assert(etch::has_non_ascii("Привет"));
 
     assert(etch::trim_before_nul("Rock\0Pop") == "Rock");
     assert(etch::trim_ascii_nul("  \tArtist \r\n\0trailing") == "Artist");
@@ -455,40 +469,89 @@ fn test_tag_bag() {
 
     bag.clear_pictures();
     assert(bag.pic_count() == 0 && bag.count() == 7);
+
+    // Multi-value add_text / count_key / get_text_nth.
+    bag.clear();
+    assert(!bag.truncated);
+    assert(bag.add_text("ARTIST", "Artist One"));
+    assert(bag.add_text("artist", "Artist Two"));
+    assert(bag.add_text("TITLE", "Track"));
+    assert(bag.add_text("Artist", "Artist Three"));
+    assert(bag.count() == 4);
+    assert(bag.count_key("ARTIST") == 3);
+    assert(bag.count_key("title") == 1);
+    assert(bag.count_key("MISSING") == 0);
+
+    let a0, ok_a0 = bag.get_text_nth("artist", 0);
+    let a1, ok_a1 = bag.get_text_nth("ARTIST", 1);
+    let a2, ok_a2 = bag.get_text_nth("Artist", 2);
+    let _, ok_a3 = bag.get_text_nth("ARTIST", 3);
+    let _, ok_neg = bag.get_text_nth("ARTIST", -1);
+    assert(ok_a0 && a0 == "Artist One");
+    assert(ok_a1 && a1 == "Artist Two");
+    assert(ok_a2 && a2 == "Artist Three");
+    assert(!ok_a3 && !ok_neg);
+
+    // get_text / set_text still target the first occurrence while preserving duplicates.
+    let first_a, ok_fa = bag.get_text("ARTIST");
+    assert(ok_fa && first_a == "Artist One");
+    assert(bag.set_text("ARTIST", "Updated First"));
+    let u0, _ = bag.get_text_nth("ARTIST", 0);
+    let u1, _ = bag.get_text_nth("ARTIST", 1);
+    assert(u0 == "Updated First" && u1 == "Artist Two");
+    assert(bag.count_key("ARTIST") == 3);
+    assert(!bag.truncated);
 }
 
 fn test_tag_bag_overflow_and_meta() {
     var bag = etch::TagBag { .. };
     var k: u8[..16] = [];
-    for i in 64 {
+    for i in 128 {
         k.clear();
         k.push('K');
-        k.push(('0' + (i / 10)) as! u8);
+        k.push(('0' + (i / 100)) as! u8);
+        k.push(('0' + ((i / 10) % 10)) as! u8);
         k.push(('0' + (i % 10)) as! u8);
         assert(bag.set_text(k[..], "val"));
     }
-    assert(bag.count() == 64);
+    assert(bag.count() == 128);
+    assert(!bag.truncated);
 
-    // Field-count overflow rolls back via defer without disturbing existing 64 fields.
+    // Field-count overflow rolls back via defer and marks `truncated`.
     assert(!bag.set_text("EXTRA", "boom"));
-    assert(bag.count() == 64);
-    let v0, ok0 = bag.get_text("K00");
+    assert(bag.truncated);
+    assert(bag.count() == 128);
+    let v0, ok0 = bag.get_text("K000");
     assert(ok0 && v0 == "val");
 
-    // Arena-capacity overflow rolls back cleanly.
+    // clear() resets truncated; add_text overflow also marks truncated and rolls back.
     bag.clear();
-    var big: u8[..12288] = [];
-    for _ in 12200 {
+    assert(!bag.truncated);
+    for _ in 128 {
+        assert(bag.add_text("DUP", "x"));
+    }
+    assert(!bag.add_text("DUP", "overflow"));
+    assert(bag.truncated);
+    assert(bag.count_key("DUP") == 128);
+
+    // Arena-capacity overflow rolls back cleanly and sets `truncated`.
+    bag.clear();
+    assert(!bag.truncated);
+    var big: u8[..24576] = [];
+    for _ in 24500 {
         big.push('A');
     }
     assert(bag.set_text("BIG", big[..]));
     assert(!bag.set_text("SECOND", big[..200]));
+    assert(bag.truncated);
     assert(bag.count() == 1);
     let big_v, ok_b = bag.get_text("BIG");
-    assert(ok_b && big_v.len == 12200);
+    assert(ok_b && big_v.len == 24500);
 
-    // Picture-capacity overflow rolls back cleanly.
-    for i in 8 {
+    // Picture-capacity overflow rolls back cleanly and sets `truncated`.
+    bag.clear();
+    assert(!bag.truncated);
+    for i in 16 {
         assert(bag.set_picture(etch::PicMeta {
             mime:     etch::PictureMime.Png,
             pic_type: i as! u8,
@@ -496,8 +559,10 @@ fn test_tag_bag_overflow_and_meta() {
             ..
         }));
     }
+    assert(!bag.truncated);
     assert(!bag.set_picture(etch::PicMeta { mime: etch::PictureMime.Jpeg, data_len: 10, .. }));
-    assert(bag.pic_count() == 8);
+    assert(bag.truncated);
+    assert(bag.pic_count() == 16);
 
     // Round-trip TagMeta -> TagBag -> TagMeta.
     var src = etch::TagMeta { .. };
@@ -521,6 +586,111 @@ fn test_tag_bag_overflow_and_meta() {
     assert(rt.has_picture && rt.picture_mime == etch::PictureMime.Webp);
 }
 
+fn test_inflate() {
+    assert(etch::adler32("") == 1);
+    assert(etch::adler32("Wikipedia") == 0x11E60398);
+
+    // 1. Stored block (BTYPE=0): "Hello, stored zlib!"
+    const z_stored: u8[30] = [
+        0x78, 0x01, 0x01, 0x13, 0x00, 0xEC, 0xFF, 0x48, 0x65, 0x6C,
+        0x6C, 0x6F, 0x2C, 0x20, 0x73, 0x74, 0x6F, 0x72, 0x65, 0x64,
+        0x20, 0x7A, 0x6C, 0x69, 0x62, 0x21, 0x44, 0x88, 0x06, 0xC4,
+    ];
+    var out: u8[..512] = [];
+    out.append("PRE:");
+    assert(etch::zlib_inflate(z_stored[..], out, 256).ok());
+    assert(out[..] == "PRE:Hello, stored zlib!");
+
+    // Raw DEFLATE stored block (without 2-byte zlib header & 4-byte Adler-32 trailer).
+    out.clear();
+    assert(etch::deflate_inflate(z_stored[2..26], out, 256).ok());
+    assert(out[..] == "Hello, stored zlib!");
+
+    // 2. Fixed Huffman (BTYPE=1) with overlapping RLE back-reference: "ABABABABABABABAB"
+    const z_fixed_rle: u8[12] = [0x78, 0x9C, 0x73, 0x74, 0x72, 0x44, 0x81, 0x00, 0x22, 0xD8, 0x04, 0x19];
+    out.clear();
+    assert(etch::zlib_inflate(z_fixed_rle[..], out, 64).ok());
+    assert(out[..] == "ABABABABABABABAB");
+
+    // Fixed Huffman with literals + longer LZ77 match.
+    const z_fixed_str: u8[27] = [
+        0x78, 0x9C, 0xF3, 0xCE, 0xCF, 0x4D, 0x2D, 0x49, 0x54, 0x70,
+        0xF3, 0x55, 0x30, 0x32, 0x30, 0x32, 0x53, 0x54, 0xF0, 0x46,
+        0xE5, 0x03, 0x00, 0x91, 0x23, 0x08, 0x5F,
+    ];
+    out.clear();
+    assert(etch::zlib_inflate(z_fixed_str[..], out, 128).ok());
+    assert(out[..] == "Kometa FM 2026! Kometa FM 2026!");
+
+    // 3. Dynamic Huffman (BTYPE=2), Huffman-only (no distance codes): "AAAAABBBBCCCDDE" * 12
+    const z_dyn_ho: u8[73] = [
+        0x78, 0x01, 0x05, 0xC1, 0x01, 0x01, 0x00, 0x00, 0x08, 0x83,
+        0xB0, 0x6C, 0xC0, 0xED, 0x5F, 0xC9, 0x0D, 0x00, 0xD5, 0x6A,
+        0x3B, 0x00, 0x54, 0xAB, 0xED, 0x00, 0x50, 0xAD, 0xB6, 0x03,
+        0x40, 0xB5, 0xDA, 0x0E, 0x00, 0xD5, 0x6A, 0x3B, 0x00, 0x54,
+        0xAB, 0xED, 0x00, 0x50, 0xAD, 0xB6, 0x03, 0x40, 0xB5, 0xDA,
+        0x0E, 0x00, 0xD5, 0x6A, 0x3B, 0x00, 0x54, 0xAB, 0xED, 0x00,
+        0x50, 0xAD, 0xB6, 0x03, 0x40, 0xB5, 0xDA, 0xEE, 0x01, 0x7B,
+        0x02, 0x2E, 0xA5,
+    ];
+    out.clear();
+    assert(etch::zlib_inflate(z_dyn_ho[..], out, 256).ok());
+    assert(out.len == 180);
+    assert(out[..15] == "AAAAABBBBCCCDDE");
+    assert(out[165..180] == "AAAAABBBBCCCDDE");
+
+    // 4. Dynamic Huffman (BTYPE=2) with LZ77 matches (314 bytes).
+    const z_dyn_lz: u8[104] = [
+        0x78, 0xDA, 0xCD, 0xCE, 0x21, 0x0A, 0x45, 0x21, 0x10, 0x05,
+        0xD0, 0xFD, 0x6F, 0x60, 0xA2, 0x18, 0x6E, 0x18, 0x8C, 0x62,
+        0x14, 0xA3, 0x18, 0xC5, 0x70, 0xC3, 0x60, 0x14, 0xA3, 0x18,
+        0x8D, 0x6F, 0x11, 0xBF, 0xFC, 0x15, 0x9C, 0x23, 0x79, 0x05,
+        0xFA, 0xEE, 0x06, 0x66, 0x3C, 0x0D, 0xBB, 0xEA, 0x65, 0xD1,
+        0xB7, 0xD9, 0x72, 0x0C, 0xF0, 0xCE, 0x79, 0x84, 0x98, 0x1B,
+        0xF7, 0xD3, 0xC2, 0xAB, 0x75, 0xA3, 0x9D, 0x38, 0x31, 0x5C,
+        0xF7, 0x0C, 0x2B, 0x0B, 0xD3, 0xB3, 0x82, 0x6B, 0x35, 0x41,
+        0xCE, 0x9A, 0x1C, 0xBD, 0x0F, 0xCE, 0x75, 0x04, 0xA9, 0xDA,
+        0x45, 0xB1, 0x97, 0x28, 0x7F, 0x69, 0xFC, 0xBA, 0xFA, 0x00,
+        0xDC, 0xE3, 0xEF, 0xCB,
+    ];
+    out.clear();
+    assert(etch::zlib_inflate(z_dyn_lz[..], out, 512).ok());
+    assert(out.len == 314);
+    for i in 250 {
+        let exp: u8 = (150 + ((i * 37 + i * i) % 100)) as! u8;
+        assert(out[i] == exp);
+    }
+    assert(out[250..314] == out[0..64]);
+
+    // 5. Bad Adler-32 checksum -> CorruptedData and defer rollback of `out`.
+    var bad_adler: u8[30] = z_stored;
+    bad_adler[29] ^= 0x01;
+    out.clear();
+    out.append("KEEP");
+    assert(etch::zlib_inflate(bad_adler[..], out, 256) == etch::Status.CorruptedData);
+    assert(out[..] == "KEEP");
+
+    // 6. Bomb protection (`max_out` and `out.cap`) -> BufferTooSmall and defer rollback.
+    out.clear();
+    out.append("KEEP");
+    assert(etch::zlib_inflate(z_stored[..], out, 10) == etch::Status.BufferTooSmall);
+    assert(out[..] == "KEEP");
+    assert(etch::zlib_inflate(z_dyn_lz[..], out, 100) == etch::Status.BufferTooSmall);
+    assert(out[..] == "KEEP");
+
+    var tiny: u8[..8] = ['X', 'Y'];
+    assert(etch::zlib_inflate(z_fixed_rle[..], tiny, 256) == etch::Status.BufferTooSmall);
+    assert(tiny[..] == "XY");
+
+    // 7. Invalid header / unsupported FDICT / truncated input.
+    const bad_fcheck: u8[6] = [0x78, 0x00, 0x03, 0x00, 0x00, 0x01];
+    assert(etch::zlib_inflate(bad_fcheck[..], out, 64) == etch::Status.InvalidFormat);
+    const bad_fdict: u8[6] = [0x78, 0xBB, 0x03, 0x00, 0x00, 0x01];
+    assert(etch::zlib_inflate(bad_fdict[..], out, 64) == etch::Status.UnsupportedFormat);
+    assert(etch::zlib_inflate(z_stored[..10], out, 64) == etch::Status.NeedMore);
+    assert(out[..] == "KEEP");
+}
+
 fn main() {
     test_types_and_meta();
     test_utf8_and_latin1();
@@ -532,5 +702,6 @@ fn main() {
     test_crc32();
     test_tag_bag();
     test_tag_bag_overflow_and_meta();
+    test_inflate();
     print("core tests ok\n");
 }

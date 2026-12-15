@@ -10,22 +10,27 @@ import core.encoding;
 import core.tag_bag;
 import id3.id3v1;
 import id3.id3v2;
+import id3.apev2;
 import riff.riff_tags;
+import riff.aiff_tags;
+import asf.asf_tags;
 import flac.flac;
 import ogg.ogg;
-import mp4.mp4_tags;
 import ebml.ebml_tags;
 import image.exif;
 import image.jpeg;
 import image.png;
+import image.gif_svg_jxl;
+import mp4.mp4_tags;
 
-const API_MPEG_SYNC_MASK:        u8  = 0xE0;
-const API_WEBP_EXIF_SCRATCH_CAP: i64 = 16384;
-const API_ID3V1_RANGE_LEN:       i64 = 128;
+const API_MPEG_SYNC_MASK:  u8  = 0xE0;
+const API_ID3V1_RANGE_LEN: i64 = 128;
+const API_TAIL_PROBE_LEN:  i64 = 16384;
 
 enum CompoundTailKind {
     Flac,
     Ogg,
+    Ape,
 }
 
 fn api_detect_ebml_media_kind(src: const u8[:]) -> MediaKind {
@@ -78,7 +83,7 @@ fn api_detect_mp4(src: const u8[:]) -> ContainerKind, MediaKind, bool {
     return ContainerKind.Unknown, MediaKind.Unknown, false;
 }
 
-// Identifies the container and high-level media kind from leading (or trailing ID3v1) bytes.
+// Identifies the container and high-level media kind from leading (or trailing ID3v1/APEv2) bytes.
 //
 // Example:
 //   let kind, media = detect(file_bytes);
@@ -96,11 +101,20 @@ fn detect(src: const u8[:]) -> ContainerKind, MediaKind {
         if src[8..12] == "WAVE" { return ContainerKind.Wav, MediaKind.Audio; }
         if src[8..12] == "WEBP" { return ContainerKind.Webp, MediaKind.Image; }
     }
+    if src.len >= 12 && src[..4] == "FORM" && (src[8..12] == "AIFF" || src[8..12] == "AIFC") {
+        return ContainerKind.Aiff, MediaKind.Audio;
+    }
+    if asf_detect(src) {
+        return ContainerKind.Asf, MediaKind.Audio;
+    }
     if src.len >= PNG_SIG_LEN && src[..PNG_SIG_LEN] == PNG_SIG[..] {
         return ContainerKind.Png, MediaKind.Image;
     }
     if src.len >= 3 && src[0] == JPEG_MARKER_PREFIX && src[1] == JPEG_M_SOI && src[2] == JPEG_MARKER_PREFIX {
         return ContainerKind.Jpeg, MediaKind.Image;
+    }
+    if src.len >= GIF_SIG_LEN && (src[..GIF_SIG_LEN] == GIF_SIG_87A || src[..GIF_SIG_LEN] == GIF_SIG_89A) {
+        return ContainerKind.Gif, MediaKind.Image;
     }
     if src.len >= 4 {
         if (src[0] == 'I' && src[1] == 'I' && src[2] == 0x2A && src[3] == 0x00)
@@ -112,8 +126,21 @@ fn detect(src: const u8[:]) -> ContainerKind, MediaKind {
             return ContainerKind.Webm, api_detect_ebml_media_kind(src);
         }
     }
+    if jxl_detect(src) {
+        return ContainerKind.Jxl, MediaKind.Image;
+    }
     let mp4_c, mp4_m, is_mp4 = api_detect_mp4(src);
     if is_mp4 { return mp4_c, mp4_m; }
+    if svg_detect(src) {
+        return ContainerKind.Svg, MediaKind.Image;
+    }
+    if src.len >= 8 && src[..8] == APEV2_MAGIC {
+        return ContainerKind.Ape, MediaKind.Audio;
+    }
+    let _, _, has_ape = apev2_find_span(src);
+    if has_ape {
+        return ContainerKind.Ape, MediaKind.Audio;
+    }
     if id3v1_has_footer(src) {
         return ContainerKind.Id3v1, MediaKind.Audio;
     }
@@ -140,15 +167,25 @@ checkfree fn api_is_partial_magic(src: const u8[:]) -> bool {
     if api_is_partial_prefix(src, FLAC_MAGIC, 4) { return true; }
     if api_is_partial_prefix(src, OGG_CAPTURE_PATTERN, 4) { return true; }
     if api_is_partial_prefix(src, "RIFF", 12) { return true; }
+    if api_is_partial_prefix(src, "FORM", 12) { return true; }
+    if api_is_partial_prefix(src, ASF_GUID_HEADER[..], 16) { return true; }
+    if api_is_partial_prefix(src, APEV2_MAGIC, 8) { return true; }
+    if api_is_partial_prefix(src, GIF_SIG_87A, GIF_SIG_LEN)
+        || api_is_partial_prefix(src, GIF_SIG_89A, GIF_SIG_LEN)
+    {
+        return true;
+    }
     if api_is_partial_prefix(src, PNG_SIG[..], PNG_SIG_LEN) { return true; }
     if src.len == 1 && src[0] == JPEG_MARKER_PREFIX { return true; }
     if src.len == 2 && src[0] == JPEG_MARKER_PREFIX && src[1] == JPEG_M_SOI { return true; }
+    if api_is_partial_prefix(src, JXL_CONTAINER_SIG[..], 12) { return true; }
     if api_is_partial_prefix(src, "II*\x00", 4) || api_is_partial_prefix(src, "MM\x00*", 4) {
         return true;
     }
     const ebml_sig: u8[4] = [0x1A, 0x45, 0xDF, 0xA3];
     if api_is_partial_prefix(src, ebml_sig[..], 4) { return true; }
     if src.len < MP4_BOX_HDR_SIZE && (src.len < 4 || src[0] == 0) { return true; }
+    if svg_validate_prefix(src) == Status.NeedMore { return true; }
     return false;
 }
 
@@ -257,10 +294,10 @@ fn api_merge_compound_tail<B>(
     var sub_meta = TagMeta { .. };
 
     if !meta.has_picture {
-        let st = if tail_kind == CompoundTailKind.Flac {
-            flac_read_into(tail, sub_bag, sub_meta, cover_out)
-        } else {
-            ogg_read_into(tail, sub_bag, sub_meta, cover_out)
+        let st = match tail_kind {
+            Flac => flac_read_into(tail, sub_bag, sub_meta, cover_out),
+            Ogg => ogg_read_into(tail, sub_bag, sub_meta, cover_out),
+            Ape => apev2_read_into(tail, sub_bag, sub_meta, cover_out),
         };
         guard st.ok() else { return st; }
         if sub_meta.has_picture {
@@ -274,10 +311,10 @@ fn api_merge_compound_tail<B>(
         }
     } else {
         var no_cov: u8[..0] = [];
-        let st = if tail_kind == CompoundTailKind.Flac {
-            flac_read_into(tail, sub_bag, sub_meta, no_cov)
-        } else {
-            ogg_read_into(tail, sub_bag, sub_meta, no_cov)
+        let st = match tail_kind {
+            Flac => flac_read_into(tail, sub_bag, sub_meta, no_cov),
+            Ogg => ogg_read_into(tail, sub_bag, sub_meta, no_cov),
+            Ape => apev2_read_into(tail, sub_bag, sub_meta, no_cov),
         };
         guard st.ok() else { return st; }
         if !id3_has_front {
@@ -291,10 +328,12 @@ fn api_merge_compound_tail<B>(
             }
             if front_len > 0 {
                 if front_len <= cover_out.cap {
-                    let st2 = if tail_kind == CompoundTailKind.Flac {
-                        flac_read_into(tail, sub_bag, sub_meta, cover_out)
-                    } else {
-                        ogg_read_into(tail, sub_bag, sub_meta, cover_out)
+                    sub_bag.clear();
+                    sub_meta.clear();
+                    let st2 = match tail_kind {
+                        Flac => flac_read_into(tail, sub_bag, sub_meta, cover_out),
+                        Ogg => ogg_read_into(tail, sub_bag, sub_meta, cover_out),
+                        Ape => apev2_read_into(tail, sub_bag, sub_meta, cover_out),
                     };
                     if st2.ok() && sub_meta.has_picture {
                         meta.has_picture = true;
@@ -353,11 +392,20 @@ fn api_read_heif(src: const u8[:], bag: TagBag&, meta: TagMeta&) -> Status {
         let est = exif_read_into(png_slice(src, hi.exif_off, hi.exif_off + hi.exif_len), bag, meta);
         guard est.ok() else { return est; }
     }
+    if hi.has_xmp {
+        meta.has_xmp = true;
+        if hi.xmp_len > 0 && hi.xmp_off >= 0 && hi.xmp_off <= src.len - hi.xmp_len {
+            exif_extract_xmp_summary(png_slice(src, hi.xmp_off, hi.xmp_off + hi.xmp_len), bag, meta);
+        }
+    }
+    if meta.orientation == 0 && hi.orientation > 0 {
+        meta.orientation = hi.orientation;
+    }
     return Status.Ok;
 }
 
 // Reads container metadata, tags, audio/image parameters, and preferred cover art into `bag`,
-// `meta`, and `cover_out`. Handles compound ID3v2+FLAC/Ogg+ID3v1 and WebP/HEIF EXIF bridges.
+// `meta`, and `cover_out`. Handles compound ID3v2+FLAC/Ogg/APEv2+ID3v1 and WebP/HEIF EXIF+XMP bridges.
 //
 // Example:
 //   let st = read_bag(file_bytes, bag, meta, cover_out);
@@ -395,17 +443,38 @@ fn read_bag<B>(src: const u8[:], bag: TagBag&, meta: TagMeta&, cover_out: B&) ->
                     guard st.ok() else { return st; }
                 }
             }
+            if strip_off > 0 && strip_off < src.len {
+                let ape_tail = src[strip_off..];
+                let _, _, has_ape = apev2_find_span(ape_tail);
+                if has_ape {
+                    st = api_merge_compound_tail(ape_tail, CompoundTailKind.Ape, bag, meta, cover_out);
+                    guard st.ok() else { return st; }
+                }
+            }
             if id3v1_has_footer(src) {
                 let _ = id3v1_parse_into(src, bag, meta);
             }
         },
         Id3v1 => {
-            st = id3v1_parse_into(src, bag, meta);
-            guard st.ok() else { return st; }
+            let _, _, has_ape = apev2_find_span(src);
+            if has_ape {
+                st = apev2_read_into(src, bag, meta, cover_out);
+                guard st.ok() else { return st; }
+                let _ = id3v1_parse_into(src, bag, meta);
+            } else {
+                st = id3v1_parse_into(src, bag, meta);
+                guard st.ok() else { return st; }
+            }
         },
         Mp3Adts => {
-            meta.container = ContainerKind.Mp3Adts;
-            meta.media_kind = MediaKind.Audio;
+            let _, _, has_ape = apev2_find_span(src);
+            if has_ape {
+                st = apev2_read_into(src, bag, meta, cover_out);
+                guard st.ok() else { return st; }
+            } else {
+                meta.container = ContainerKind.Mp3Adts;
+                meta.media_kind = MediaKind.Audio;
+            }
         },
         Flac => {
             st = flac_read_into(src, bag, meta, cover_out);
@@ -418,6 +487,21 @@ fn read_bag<B>(src: const u8[:], bag: TagBag&, meta: TagMeta&, cover_out: B&) ->
         Wav => {
             st = riff_read_wav(src, bag, meta, cover_out);
             guard st.ok() else { return st; }
+        },
+        Aiff => {
+            st = aiff_read_into(src, bag, meta, cover_out);
+            guard st.ok() else { return st; }
+        },
+        Asf => {
+            st = asf_read_into(src, bag, meta, cover_out);
+            guard st.ok() else { return st; }
+        },
+        Ape => {
+            st = apev2_read_into(src, bag, meta, cover_out);
+            guard st.ok() else { return st; }
+            if id3v1_has_footer(src) {
+                let _ = id3v1_parse_into(src, bag, meta);
+            }
         },
         Mp4 => {
             if mkind == MediaKind.Image {
@@ -460,6 +544,18 @@ fn read_bag<B>(src: const u8[:], bag: TagBag&, meta: TagMeta&, cover_out: B&) ->
             st = tiff_read_into(src, bag, meta);
             guard st.ok() else { return st; }
         },
+        Gif => {
+            st = gif_read_into(src, bag, meta);
+            guard st.ok() else { return st; }
+        },
+        Svg => {
+            st = svg_read_into(src, bag, meta);
+            guard st.ok() else { return st; }
+        },
+        Jxl => {
+            st = jxl_read_into(src, bag, meta);
+            guard st.ok() else { return st; }
+        },
         Unknown => {
             return Status.InvalidFormat;
         },
@@ -478,47 +574,7 @@ fn read<B>(src: const u8[:], meta: TagMeta&, cover_out: B&) -> Status {
     return read_bag(src, bag, meta, cover_out);
 }
 
-fn api_pick_bag(
-    meta_val: const u8[:],
-    bag:      const TagBag&,
-    k0:       const u8[:],
-    k1:       const u8[:] = "",
-    k2:       const u8[:] = "",
-    k3:       const u8[:] = "",
-) -> const u8[:] {
-    if meta_val.len > 0 { return meta_val; }
-    let v0, ok0 = bag.get_text(k0);
-    if ok0 && v0.len > 0 { return v0; }
-    if k1.len > 0 {
-        let v1, ok1 = bag.get_text(k1);
-        if ok1 && v1.len > 0 { return v1; }
-    }
-    if k2.len > 0 {
-        let v2, ok2 = bag.get_text(k2);
-        if ok2 && v2.len > 0 { return v2; }
-    }
-    if k3.len > 0 {
-        let v3, ok3 = bag.get_text(k3);
-        if ok3 && v3.len > 0 { return v3; }
-    }
-    return "";
-}
-
-fn api_is_png_mapped_key(k: const u8[:]) -> bool {
-    return ascii_ieq(k, "Title") || ascii_ieq(k, "TIT2")
-        || ascii_ieq(k, "Artist") || ascii_ieq(k, "Author") || ascii_ieq(k, "TPE1")
-        || ascii_ieq(k, "Comment") || ascii_ieq(k, "Description") || ascii_ieq(k, "COMM")
-        || ascii_ieq(k, "Software") || ascii_ieq(k, "Encoder") || ascii_ieq(k, "TENC")
-        || ascii_ieq(k, "Creation Time") || ascii_ieq(k, "Date") || ascii_ieq(k, "Year") || ascii_ieq(k, "TDRC");
-}
-
-fn api_write_png_text_if_nonempty<B>(kw: const u8[:], val: const u8[:], out: B&) -> Status {
-    let clean = trim_before_nul(val);
-    if clean.len == 0 { return Status.Ok; }
-    return png_write_text(kw, clean, out);
-}
-
-fn api_write_png<B>(
+fn api_write_webp<B>(
     src:  const u8[:],
     bag:  const TagBag&,
     meta: const TagMeta&,
@@ -526,64 +582,12 @@ fn api_write_png<B>(
     out:  B&,
 ) -> Status {
     if opts.strip_privacy {
-        return png_strip_privacy(src, opts, out);
+        return api_strip_webp(src, opts, out);
     }
-    let s_st = png_check_sig(src);
-    guard s_st.ok() else { return s_st; }
-    guard out.cap - out.len >= PNG_SIG_LEN else { return Status.BufferTooSmall; }
-    out.append(PNG_SIG[..]);
-
-    var pos: i64 = PNG_SIG_LEN;
-    let ihdr, st0 = png_next_chunk(src, pos);
-    guard st0.ok() else { return st0; }
-    guard png_type_is(src, ihdr.type_off, "IHDR") && ihdr.data_len == PNG_IHDR_LEN else {
-        return Status.CorruptedData;
-    }
-    let ihdr_raw = png_slice(src, ihdr.raw_off, pos);
-    guard out.cap - out.len >= ihdr_raw.len else { return Status.BufferTooSmall; }
-    out.append(ihdr_raw);
-
-    var st = api_write_png_text_if_nonempty("Title", api_pick_bag(meta.title_slice(), bag, "Title", "TITLE", "TIT2"), out);
-    guard st.ok() else { return st; }
-    st = api_write_png_text_if_nonempty("Artist", api_pick_bag(meta.artist_slice(), bag, "Artist", "Author", "ARTIST", "TPE1"), out);
-    guard st.ok() else { return st; }
-    st = api_write_png_text_if_nonempty("Comment", api_pick_bag(meta.comment_slice(), bag, "Comment", "Description", "COMMENT", "COMM"), out);
-    guard st.ok() else { return st; }
-    st = api_write_png_text_if_nonempty("Software", api_pick_bag(meta.encoder_slice(), bag, "Software", "Encoder", "ENCODER", "TENC"), out);
-    guard st.ok() else { return st; }
-    st = api_write_png_text_if_nonempty("Creation Time", api_pick_bag(meta.year_slice(), bag, "Creation Time", "DATE", "YEAR", "TDRC"), out);
-    guard st.ok() else { return st; }
-
-    if opts.preserve_unknown {
-        for i in bag.count() {
-            let k = bag.key_at(i);
-            let v = trim_before_nul(bag.val_at(i));
-            if v.len > 0 && !api_is_png_mapped_key(k) && png_valid_keyword(k) {
-                st = png_write_text(k, v, out);
-                guard st.ok() else { return st; }
-            }
-        }
-    }
-
-    loop {
-        let ch, cst = png_next_chunk(src, pos);
-        guard cst.ok() else { return cst; }
-        let is_iend = png_type_is(src, ch.type_off, "IEND");
-        if is_iend { guard ch.data_len == 0 else { return Status.CorruptedData; } }
-        let is_txt = png_type_is(src, ch.type_off, "tEXt")
-            || png_type_is(src, ch.type_off, "iTXt")
-            || png_type_is(src, ch.type_off, "zTXt");
-        if png_type_is(src, ch.type_off, "eXIf") && opts.strip_gps_only {
-            st = png_write_stripped_exif(png_slice(src, ch.data_off, ch.data_off + ch.data_len), opts, out);
-            guard st.ok() else { return st; }
-        } else if !is_txt && (png_is_safe_chunk(src, ch.type_off) || opts.preserve_unknown || png_type_is(src, ch.type_off, "eXIf")) {
-            let raw_chunk = png_slice(src, ch.raw_off, pos);
-            guard out.cap - out.len >= raw_chunk.len else { return Status.BufferTooSmall; }
-            out.append(raw_chunk);
-        }
-        if is_iend { break; }
-    }
-    return Status.Ok;
+    var exif_buf: u8[..32768] = [];
+    let est = exif_build_from_meta(bag, meta, false, exif_buf);
+    guard est.ok() else { return est; }
+    return webp_write_exif(src, exif_buf[..], WebpXmpMode.Keep, out);
 }
 
 fn api_resolve_id3_body(src: const u8[:], kind: ContainerKind) -> i64, i64, Status {
@@ -631,7 +635,8 @@ fn api_write_id3<B>(
 
     var wopts = opts;
     if opts.strip_privacy { wopts.preserve_unknown = false; }
-    let st2 = id3v2_write_v24(bag, meta, "", cover_mime, cover_bytes, wopts, out);
+    let src_tag: const u8[:] = if kind == ContainerKind.Id3v2 { png_slice(src, 0, body_start) } else { "" };
+    let st2 = id3v2_rewrite_v24(src_tag, bag, meta, "", cover_mime, cover_bytes, wopts, out);
     guard st2.ok() else { return st2; }
 
     let body = png_slice(src, body_start, body_end);
@@ -639,7 +644,8 @@ fn api_write_id3<B>(
     if body.len > 0 {
         out.append(body);
     }
-    if !opts.strip_privacy {
+    let had_id3v1 = id3v1_has_footer(src) || kind == ContainerKind.Id3v1;
+    if had_id3v1 && !opts.strip_privacy {
         let v1_meta = api_fill_missing_meta(bag, meta);
         let st1 = id3v1_append(v1_meta, out);
         guard st1.ok() else { return st1; }
@@ -682,11 +688,17 @@ fn write<B>(
             st = mp4_rewrite_tags(src, bag, meta, cover_mime, cover_bytes, opts, out);
         },
         Wav => { st = riff_rewrite_wav_info(src, bag, meta, "", cover_mime, cover_bytes, opts, out); },
+        Aiff => { st = aiff_rewrite_tags(src, bag, meta, "", cover_mime, cover_bytes, opts, out); },
+        Asf => { st = asf_rewrite_tags(src, bag, meta, cover_mime, cover_bytes, opts, out); },
+        Ape => { st = apev2_rewrite(src, bag, meta, cover_mime, cover_bytes, opts, out); },
         Id3v2, Id3v1, Mp3Adts => {
             st = api_write_id3(src, kind, bag, meta, cover_mime, cover_bytes, opts, out);
         },
-        Png => { st = api_write_png(src, bag, meta, opts, out); },
-        Jpeg, Webp, Tiff, Webm, Unknown => { return Status.UnsupportedFormat; },
+        Png => { st = png_write_metadata(src, bag, meta, opts, out); },
+        Jpeg => { st = jpeg_write_metadata(src, bag, meta, opts, out); },
+        Webp => { st = api_write_webp(src, bag, meta, opts, out); },
+        Webm => { st = ebml_write_tags(src, bag, meta, opts, out); },
+        Tiff, Gif, Svg, Jxl, Unknown => { return Status.UnsupportedFormat; },
     }
     guard st.ok() else { return st; }
     committed = true;
@@ -697,23 +709,20 @@ fn api_strip_webp<B>(src: const u8[:], strip_opts: WriteOpts, out: B&) -> Status
     let info, st = riff_inspect_webp(src);
     guard st.ok() else { return st; }
 
-    var rep_exif: u8[..16384] = [];
+    var rep_exif: u8[..65536] = [];
     if info.has_exif && info.exif_len > 0 && info.exif_off >= 0 && info.exif_off <= src.len - info.exif_len {
         let est = exif_strip_tiff(png_slice(src, info.exif_off, info.exif_off + info.exif_len), strip_opts, rep_exif);
         guard est.ok() else { return est; }
     }
-    return webp_strip_chunks(src, rep_exif[..], WebpXmpMode.Strip, WebpIccMode.Keep, out);
+    let xmp_mode = if strip_opts.strip_gps_only { WebpXmpMode.Keep } else { WebpXmpMode.Strip };
+    return webp_strip_chunks(src, rep_exif[..], xmp_mode, WebpIccMode.Keep, out);
 }
 
 fn api_strip_id3<B>(src: const u8[:], kind: ContainerKind, out: B&) -> Status {
     let body_start, body_end, bst = api_resolve_id3_body(src, kind);
     guard bst.ok() else { return bst; }
     let body = png_slice(src, body_start, body_end);
-    guard body.len <= out.cap - out.len else { return Status.BufferTooSmall; }
-    if body.len > 0 {
-        out.append(body);
-    }
-    return Status.Ok;
+    return apev2_strip(body, out);
 }
 
 // Losslessly strips privacy metadata (GPS, EXIF/XMP/COM/IPTC, or container audio tags) into `out`.
@@ -744,10 +753,16 @@ fn strip_privacy<B>(src: const u8[:], opts: WriteOpts, out: B&) -> Status {
     match kind {
         Jpeg => { st = jpeg_strip_privacy(src, strip_opts, out); },
         Png => { st = png_strip_privacy(src, strip_opts, out); },
-        Tiff => { st = exif_strip_tiff(src, strip_opts, out); },
+        Tiff => { st = tiff_strip_privacy(src, strip_opts, out); },
         Webp => { st = api_strip_webp(src, strip_opts, out); },
+        Gif => { st = gif_strip_privacy(src, strip_opts, out); },
+        Svg => { st = svg_strip_privacy(src, strip_opts, out); },
+        Jxl => { st = jxl_strip_privacy(src, strip_opts, out); },
         Id3v2, Id3v1, Mp3Adts => { st = api_strip_id3(src, kind, out); },
         Wav => { st = riff_strip_wav_tags(src, out); },
+        Aiff => { st = aiff_strip_tags(src, out); },
+        Asf => { st = asf_strip_tags(src, out); },
+        Ape => { st = apev2_strip(png_slice(src, 0, id3v1_strip_len(src)), out); },
         Flac => {
             var flac_opts = strip_opts;
             flac_opts.preserve_unknown = opts.preserve_unknown;
@@ -757,8 +772,11 @@ fn strip_privacy<B>(src: const u8[:], opts: WriteOpts, out: B&) -> Status {
             st = ogg_rewrite_comments(src, empty_bag, empty_meta, PictureMime.None, "", strip_opts, out);
         },
         Mp4 => {
-            if mkind == MediaKind.Image { return Status.UnsupportedFormat; }
-            st = mp4_rewrite_tags(src, empty_bag, empty_meta, PictureMime.None, "", strip_opts, out);
+            if mkind == MediaKind.Image {
+                st = mp4_strip_heif_privacy(src, strip_opts, out);
+            } else {
+                st = mp4_rewrite_tags(src, empty_bag, empty_meta, PictureMime.None, "", strip_opts, out);
+            }
         },
         Webm => {
             guard src.len <= out.cap - out.len else { return Status.BufferTooSmall; }
@@ -774,7 +792,7 @@ fn strip_privacy<B>(src: const u8[:], opts: WriteOpts, out: B&) -> Status {
     return Status.Ok;
 }
 
-// Stateful Sans-IO range-probing session for head + tail metadata extraction (MP4, WebM, ID3v1).
+// Stateful Sans-IO range-probing session for head + tail metadata extraction (MP4, WebM, APEv2, ID3v1).
 struct ProbeSession {
     container:   ContainerKind = ContainerKind.Unknown,
     media_kind:  MediaKind     = MediaKind.Unknown,
@@ -857,11 +875,11 @@ fn feed_head<B>(
     guard st.ok() else { return RangeReq { .. }, st; }
     if (kind == ContainerKind.Mp3Adts || kind == ContainerKind.Id3v1)
         && ps.file_size > head.len
-        && ps.file_size >= API_ID3V1_RANGE_LEN
     {
+        let tail_len = min(ps.file_size, API_TAIL_PROBE_LEN);
         let req = RangeReq {
-            offset: ps.file_size - API_ID3V1_RANGE_LEN,
-            length: API_ID3V1_RANGE_LEN,
+            offset: ps.file_size - tail_len,
+            length: tail_len,
             valid:  true,
         };
         ps.pending_req = req;
@@ -871,6 +889,25 @@ fn feed_head<B>(
     ps.media_kind = meta.media_kind;
     ps.done = true;
     return RangeReq { .. }, Status.Ok;
+}
+
+fn api_ape_needed_tail_req(chunk: const u8[:], chunk_off: i64, req_out: RangeReq&) -> bool {
+    let ftr_end = if id3v1_has_footer(chunk) { chunk.len - ID3V1_TAG_LEN } else { chunk.len };
+    guard ftr_end >= APEV2_HEADER_LEN && chunk_off >= 0 else { return false; }
+    let ftr, ok = apev2_parse_header_at(chunk, ftr_end - APEV2_HEADER_LEN);
+    guard ok && ftr.version == APEV2_VERSION else { return false; }
+    guard (ftr.flags & APEV2_FLAG_IS_HEADER) == 0 && (ftr.flags & APEV2_FLAG_NO_FOOTER) == 0 else {
+        return false;
+    }
+    let tag_sz: i64 = ftr.tag_size;
+    guard tag_sz >= APEV2_HEADER_LEN else { return false; }
+    let hdr_extra: i64 = if (ftr.flags & APEV2_FLAG_HAS_HEADER) != 0 { APEV2_HEADER_LEN } else { 0 };
+    let need_ape = tag_sz + hdr_extra;
+    guard need_ape > ftr_end && need_ape - ftr_end <= chunk_off else { return false; }
+    let new_off = chunk_off + ftr_end - need_ape;
+    let new_len = need_ape + (chunk.len - ftr_end);
+    req_out = RangeReq { offset: new_off, length: new_len, valid: true };
+    return true;
 }
 
 // Feeds the byte slice fetched for `ps.pending_req` into `ps` to complete tag extraction.
@@ -921,13 +958,30 @@ fn feed_range<B>(
             ps.done = true;
             return Status.Ok;
         },
-        Mp3Adts, Id3v1 => {
-            guard chunk.len >= API_ID3V1_RANGE_LEN else { return Status.NeedMore; }
-            if id3v1_has_footer(chunk) {
-                let st = id3v1_parse_into(chunk, bag, meta);
-                guard st.ok() else { return st; }
-                meta.container = ContainerKind.Id3v1;
-                ps.container = ContainerKind.Id3v1;
+        Mp3Adts, Id3v1, Ape => {
+            let _, _, has_ape = apev2_find_span(chunk);
+            if has_ape {
+                let ast = apev2_read_into(chunk, bag, meta, cover_out);
+                guard ast.ok() else { return ast; }
+                meta.container = ContainerKind.Ape;
+                ps.container = ContainerKind.Ape;
+                if id3v1_has_footer(chunk) {
+                    let _ = id3v1_parse_into(chunk, bag, meta);
+                }
+            } else {
+                var more_req = RangeReq { .. };
+                if api_ape_needed_tail_req(chunk, ps.pending_req.offset, more_req)
+                    && more_req.offset < ps.pending_req.offset
+                {
+                    ps.pending_req = more_req;
+                    return Status.NeedRange;
+                }
+                if id3v1_has_footer(chunk) {
+                    let st = id3v1_parse_into(chunk, bag, meta);
+                    guard st.ok() else { return st; }
+                    meta.container = ContainerKind.Id3v1;
+                    ps.container = ContainerKind.Id3v1;
+                }
             }
             ps.pending_req = RangeReq { .. };
             ps.done = true;

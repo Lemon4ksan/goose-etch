@@ -335,3 +335,126 @@ fn jpeg_strip_privacy<B>(src: const u8[:], opts: WriteOpts, out: B&) -> Status {
     }
     return Status.Ok;
 }
+
+fn jpeg_emit_new_metadata<B>(
+    bag:  const TagBag&,
+    meta: const TagMeta&,
+    opts: WriteOpts,
+    out:  B&,
+) -> Status {
+    let seg_out = out.len;
+    let hdr_need = 4 + JPEG_EXIF_PREFIX_LEN;
+    guard out.cap - out.len >= hdr_need else { return Status.BufferTooSmall; }
+    out.push(JPEG_MARKER_PREFIX);
+    out.push(JPEG_M_APP1);
+    let _ = write_u16be(out, 0);
+    out.append(JPEG_EXIF_PREFIX);
+
+    var est = Status.Ok;
+    if opts.strip_privacy {
+        if meta.orientation >= 2 && meta.orientation <= 8 {
+            est = exif_build_orientation_only(meta.orientation, true, out);
+        }
+    } else {
+        est = exif_build_from_meta(bag, meta, true, out);
+    }
+    guard est.ok() else { return est; }
+
+    let tiff_len = out.len - (seg_out + hdr_need);
+    if tiff_len == 0 {
+        out.resize(seg_out);
+    } else {
+        let seg_len = 2 + JPEG_EXIF_PREFIX.len + tiff_len;
+        guard seg_len <= 65535 else { return Status.CorruptedData; }
+        let _ = patch_u16be(out[..], seg_out + 2, seg_len as! u16);
+    }
+
+    if !opts.strip_privacy && meta.comment_len > 0 {
+        let cst = jpeg_write_seg(JPEG_M_COM, meta.comment_slice(), out);
+        guard cst.ok() else { return cst; }
+    }
+    return Status.Ok;
+}
+
+// Rewrites JPEG metadata from `bag` and `meta` into `out`, preserving SOI, APP0, APP2 ICC_PROFILE,
+// DQT, DHT, DRI, SOF*, APP14, and copying SOS..EOF bit-exact.
+// Emits an APP1 `Exif\0\0` block via `exif_build_from_meta` (and COM when `meta.comment_len > 0`
+// and `!opts.strip_privacy`). Rolls back `out` via `defer` on malformed input or overflow.
+//
+// Example:
+//   // jpeg_write_metadata(src, bag, meta, WriteOpts { .. }, out) -> new APP1 Exif + bit-exact SOS..EOI
+fn jpeg_write_metadata<B>(
+    src:  const u8[:],
+    bag:  const TagBag&,
+    meta: const TagMeta&,
+    opts: WriteOpts,
+    out:  B&,
+) -> Status {
+    let h_st = jpeg_check_soi(src);
+    guard h_st.ok() else { return h_st; }
+
+    let saved_len: i64 = out.len;
+    var committed = false;
+    defer if !committed {
+        out.resize(saved_len);
+    }
+
+    guard out.cap - out.len >= 2 else { return Status.BufferTooSmall; }
+    out.push(JPEG_MARKER_PREFIX);
+    out.push(JPEG_M_SOI);
+
+    var meta_emitted = false;
+    var pos: i64 = 2;
+    loop {
+        let seg, st = jpeg_next_seg(src, pos);
+        guard st.ok() else { return st; }
+        if seg.marker == JPEG_M_SOS {
+            if !meta_emitted {
+                let mst = jpeg_emit_new_metadata(bag, meta, opts, out);
+                guard mst.ok() else { return mst; }
+                meta_emitted = true;
+            }
+            let tail = jpeg_slice(src, seg.marker_pos, src.len);
+            guard out.cap - out.len >= tail.len else { return Status.BufferTooSmall; }
+            out.append(tail);
+            committed = true;
+            return Status.Ok;
+        }
+        if seg.standalone {
+            if seg.marker == JPEG_M_EOI && !meta_emitted {
+                let mst = jpeg_emit_new_metadata(bag, meta, opts, out);
+                guard mst.ok() else { return mst; }
+                meta_emitted = true;
+            }
+            guard out.cap - out.len >= 2 else { return Status.BufferTooSmall; }
+            out.push(JPEG_MARKER_PREFIX);
+            out.push(seg.marker);
+            if seg.marker == JPEG_M_EOI {
+                committed = true;
+                return Status.Ok;
+            }
+            continue;
+        }
+        if seg.marker != JPEG_M_APP0 && !meta_emitted {
+            let mst = jpeg_emit_new_metadata(bag, meta, opts, out);
+            guard mst.ok() else { return mst; }
+            meta_emitted = true;
+        }
+        let payload = jpeg_slice(src, seg.payload_off, seg.payload_off + seg.payload_len);
+        if seg.marker == JPEG_M_APP1 {
+            if jpeg_has_prefix(payload, JPEG_EXIF_PREFIX) {
+                continue;
+            }
+            if !opts.strip_privacy && opts.preserve_unknown {
+                let wst = jpeg_write_seg(seg.marker, payload, out);
+                guard wst.ok() else { return wst; }
+            }
+        } else if seg.marker == JPEG_M_COM {
+            continue;
+        } else if jpeg_should_keep_seg(seg.marker, payload, opts) {
+            let wst = jpeg_write_seg(seg.marker, payload, out);
+            guard wst.ok() else { return wst; }
+        }
+    }
+    return Status.Ok;
+}
