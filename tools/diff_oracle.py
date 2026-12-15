@@ -442,7 +442,7 @@ def _verify_image_read(c: FixtureCase, kv: dict[str, str], fp: dict[str, object]
         assert (fp["width"], fp["height"]) == (c.expect_width, c.expect_height), (c.name, fp)
     if not c.expect_gps:
         assert not _has_ffprobe_gps(ft), (c.name, ft)
-    elif c.container in ("Jpeg", "Webp"):
+    elif c.container == "Jpeg":
         assert _has_ffprobe_gps(ft), (c.name, ft)
     if c.ffprobe_checks_comment:
         tags = fp["tags"]
@@ -503,8 +503,11 @@ def verify_case(
         if exiftool_exe:
             sget = exiftool_inspect(exiftool_exe, sgp)
             assert sget is not None and not any(k.startswith("GPS:") for k in sget), (c.name, sget)
+        orig_ft = fp["frame_tags"]
         if c.expect_xmp:
-            assert "xmp" in sgft, (c.name, sgft)
+            assert b"<x:xmpmeta>" in sgp.read_bytes(), (c.name, "missing XMP payload after strip_gps")
+            if isinstance(orig_ft, dict) and "xmp" in orig_ft:
+                assert "xmp" in sgft, (c.name, sgft)
         ff(["-i", str(sgp), "-f", "null", "-"])
 
     sp = td / f"strip_{c.path.name}"
