@@ -43,16 +43,16 @@ for the [Goose programming language](https://github.com/aardappel/goose)
 
 ```goose
 import std;
-import os;
 import etch from "github.com/Lemon4ksan/goose-etch@v0.1.0";
 
-fn main() {
-    let data, ok = os::read_file("track.flac");
-    guard ok else { return; }
+fn inspect_bytes(data: const u8[:]) {
+    let kind, media = etch::detect(data);
+    let _ = kind;
+    let _ = media;
 
     var meta = etch::TagMeta { .. };
-    var cover: u8[>..] = [];
-    let st = etch::read(data[..], meta, cover);
+    var cover: u8[..65536] = [];
+    let st = etch::read(data, meta, cover);
     if etch::ok(st) && meta.found {
         print(meta.artist_slice(), " - ", meta.title_slice(), "\n");
     }
