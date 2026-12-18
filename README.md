@@ -1,6 +1,13 @@
 # goose-etch
 
-Pure-Goose, Sans-IO audio, video, and image metadata library (`namespace etch;`).
+[![Goose Language](https://img.shields.io/badge/lang-goose-blue.svg?style=flat-square)](https://github.com/aardappel/goose)
+[![License](https://img.shields.io/badge/license-Apache%202.0-lightgrey.svg?style=flat-square)](LICENSE)
+[![CI](https://img.shields.io/github/actions/workflow/status/Lemon4ksan/goose-etch/ci.yml?branch=main&style=flat-square)](https://github.com/Lemon4ksan/goose-etch/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/Lemon4ksan/goose-etch?style=flat-square)](https://github.com/Lemon4ksan/goose-etch/releases)
+
+Pure-Goose, Sans-IO audio, video, and image metadata library (`namespace etch;`)
+for the [Goose programming language](https://github.com/aardappel/goose)
+(`v2026.5+`; Linux x64, macOS arm64, Windows x64, and `wasm32`).
 
 - **Zero heap allocations** and **zero extra data stacks (`T[>..]`)** on parsing, encoding, and privacy-stripping paths.
 - **Zero OS / C shims**: uses only freestanding Goose `std`; compiles cleanly on native targets and `wasm32`.
@@ -31,6 +38,26 @@ Pure-Goose, Sans-IO audio, video, and image metadata library (`namespace etch;`)
 - [`mp4/mp4_tags.goose`](mp4/mp4_tags.goose), [`ebml/ebml_tags.goose`](ebml/ebml_tags.goose): ISO BMFF/MP4/HEIF reader/privacy stripper, `NeedRange` prober, `stco`/`co64`-shifting rewriter; EBML/WebM/Matroska `Info`/`Tracks`/`Tags`/`Attachments`/`SeekHead` prober, writer, and `Void` tag stripper.
 - [`image/exif.goose`](image/exif.goose), [`image/jpeg.goose`](image/jpeg.goose), [`image/png.goose`](image/png.goose), [`image/gif_svg_jxl.goose`](image/gif_svg_jxl.goose): TIFF/EXIF parser + pixel-safe `tiff_strip_privacy` + EXIF builder/XMP extractor, JPEG segment reader/writer/stripper, PNG CRC-32 chunk reader/`tEXt`/`iTXt`/`eXIf` writer/stripper, and GIF/SVG/JXL readers + privacy strippers.
 - [`tests/`](tests/): `goose-lit` suites (`core_test`, `id3_test`, `ape_test`, `riff_test`, `aiff_asf_test`, `flac_ogg_test`, `mp4_ebml_test`, `image_test`, `image_extra_test`, `api_roundtrip_test`).
+
+## Quick start
+
+```goose
+import std;
+import os;
+import etch from "github.com/Lemon4ksan/goose-etch@v0.1.0";
+
+fn main() {
+    let data, ok = os::read_file("track.flac");
+    guard ok else { return; }
+
+    var meta = etch::TagMeta { .. };
+    var cover: u8[>..] = [];
+    let st = etch::read(data[..], meta, cover);
+    if etch::ok(st) && meta.found {
+        print(meta.artist_slice(), " - ", meta.title_slice(), "\n");
+    }
+}
+```
 
 ## Verification
 
