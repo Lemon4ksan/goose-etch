@@ -1,5 +1,5 @@
 # goose-sloc baseline v1 bce_measured=1
-TOTAL 27 19572 15593 160810 856 18 0
+TOTAL 27 19572 15593 160810 856 51 0
 DIR . 1 21 21 101 3 0
 DIR api 1 904 781 8262 37 0
 DIR asf 1 1041 808 9004 26 0
@@ -23,8 +23,8 @@ FILE ebml/ebml_tags.goose 1621 1438 14433 40 89 0 0
 FILE flac/flac.goose 1230 930 9019 45 76 0 0
 FILE id3/apev2.goose 936 688 7195 35 74 0 0
 FILE id3/id3v1.goose 205 151 1798 34 74 0 0
-FILE id3/id3v2.goose 1527 1237 11771 57 81 0 0
-FILE image/exif.goose 1182 988 9996 35 84 0 0
+FILE id3/id3v2.goose 1527 1237 11771 57 81 1 0
+FILE image/exif.goose 1182 988 9996 35 84 2 0
 FILE image/gif_svg_jxl.goose 1029 974 8454 62 95 0 0
 FILE image/jpeg.goose 396 351 3109 24 89 0 0
 FILE image/png.goose 599 523 5298 37 87 0 0
@@ -35,7 +35,27 @@ FILE ledger/plan_strip.goose 210 149 1493 15 71 6 0
 FILE ledger/sim.goose 232 218 3063 10 94 3 0
 FILE ledger/slice_util.goose 85 70 773 18 82 0 0
 FILE ledger/step.goose 277 173 2448 7 62 9 0
-FILE mp4/mp4_tags.goose 2570 2132 21618 35 83 0 0
-FILE ogg/ogg.goose 1278 950 8991 49 74 0 0
+FILE mp4/mp4_tags.goose 2570 2132 21618 35 83 6 0
+FILE ogg/ogg.goose 1278 950 8991 49 74 24 0
 FILE riff/aiff_tags.goose 444 321 3317 25 72 0 0
 FILE riff/riff_tags.goose 801 633 6350 32 79 0 0
+SCOPE Detect_Formats bench 904 781 0 0 0
+SCOPE Read_ID3v2_Compound bench 3866 3099 0 0 0
+SCOPE Read_FLAC_Metadata bench 1230 930 0 0 0
+SCOPE Read_Ogg_Opus bench 2508 1880 0 0 0
+SCOPE Read_MP4_Moov bench 2570 2132 0 0 0
+SCOPE Read_WebM_EBML bench 1621 1438 0 0 0
+SCOPE Read_WAV_RIFF bench 2328 1870 0 0 0
+SCOPE Read_JPEG_EXIF_XMP bench 1578 1339 0 0 0
+SCOPE Read_PNG_Chunks bench 1781 1511 0 0 0
+SCOPE Write_ID3v2 bench 2636 2169 0 0 0
+SCOPE Write_FLAC_InPlace bench 1230 930 0 0 0
+SCOPE Write_Ogg_Opus bench 2508 1880 0 0 0
+SCOPE Write_MP4_ShiftOffsets bench 2570 2132 0 0 0
+SCOPE Strip_JPEG_Privacy bench 1578 1339 0 0 0
+SCOPE Strip_PNG_Privacy bench 1781 1511 0 0 0
+SCOPE Strip_WebP_Privacy bench 1983 1621 0 0 0
+SCOPE Strip_WebM_InPlace bench 1621 1438 0 0 0
+SCOPE ProbeSession_MP4_Range bench 3474 2913 0 0 0
+SCOPE Core_CP1251_Base64 bench 1073 819 0 0 0
+SCOPE Core_TagBag_Roundtrip bench 719 511 0 0 0
