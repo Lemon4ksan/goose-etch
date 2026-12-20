@@ -272,7 +272,7 @@ checkfree fn mp4_decode_f64_u32(buf: const u8[:], off: i64) -> u32 {
 
 checkfree fn mp4_scale_duration_ms(dur: u64, timescale: u32) -> u64 {
     guard timescale > 0 && dur > 0 else { return 0; }
-    let ts:      u64 = timescale;
+    let ts: u64 = timescale;
     // Defense(integer-overflow): splits duration scaling into quotient and remainder when dur > u64::MAX / 1000. Cost: multiplying long timescale durations by 1000 wraps u64 and corrupts reported duration_ms.
     let max_mul: u64 = 0xFFFF_FFFF_FFFF_FFFF / 1000;
     if dur <= max_mul {
