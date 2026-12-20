@@ -1,14 +1,15 @@
 # goose-sloc baseline v1 bce_measured=1
-TOTAL 20 18004 14628 147835 748 33 0
+TOTAL 27 19572 15593 160810 856 51 0
 DIR . 1 21 21 101 3 0
 DIR api 1 904 781 8262 37 0
 DIR asf 1 1041 808 9004 26 0
 DIR core 4 2220 1702 19119 182 0
-DIR ebml 1 1621 1438 14433 35 0
+DIR ebml 1 1621 1438 14433 40 0
 DIR flac 1 1230 930 9019 45 0
 DIR id3 3 2668 2076 20764 126 0
 DIR image 4 3206 2836 26857 158 0
-DIR mp4 1 2570 2132 21618 30 0
+DIR ledger 7 1568 965 12975 98 0
+DIR mp4 1 2570 2132 21618 35 0
 DIR ogg 1 1278 950 8991 49 0
 DIR riff 2 1245 954 9667 57 0
 FILE etch.goose 21 21 101 3 100 0 0
@@ -18,7 +19,7 @@ FILE core/encoding.goose 1073 819 9764 114 76 0 0
 FILE core/inflate.goose 428 372 3690 16 87 0 0
 FILE core/tag_bag.goose 468 388 3988 30 83 0 0
 FILE core/types.goose 251 123 1677 22 49 0 0
-FILE ebml/ebml_tags.goose 1621 1438 14433 35 89 0 0
+FILE ebml/ebml_tags.goose 1621 1438 14433 40 89 0 0
 FILE flac/flac.goose 1230 930 9019 45 76 0 0
 FILE id3/apev2.goose 936 688 7195 35 74 0 0
 FILE id3/id3v1.goose 205 151 1798 34 74 0 0
@@ -27,7 +28,14 @@ FILE image/exif.goose 1182 988 9996 35 84 2 0
 FILE image/gif_svg_jxl.goose 1029 974 8454 62 95 0 0
 FILE image/jpeg.goose 396 351 3109 24 89 0 0
 FILE image/png.goose 599 523 5298 37 87 0 0
-FILE mp4/mp4_tags.goose 2570 2132 21618 30 83 6 0
+FILE ledger/adapter_etch.goose 508 299 4082 8 59 0 0
+FILE ledger/etch_ledger.goose 9 9 29 3 100 0 0
+FILE ledger/ir.goose 247 47 1087 37 19 0 0
+FILE ledger/plan_strip.goose 210 149 1493 15 71 6 0
+FILE ledger/sim.goose 232 218 3063 10 94 3 0
+FILE ledger/slice_util.goose 85 70 773 18 82 0 0
+FILE ledger/step.goose 277 173 2448 7 62 9 0
+FILE mp4/mp4_tags.goose 2570 2132 21618 35 83 6 0
 FILE ogg/ogg.goose 1278 950 8991 49 74 24 0
 FILE riff/aiff_tags.goose 444 321 3317 25 72 0 0
 FILE riff/riff_tags.goose 801 633 6350 32 79 0 0

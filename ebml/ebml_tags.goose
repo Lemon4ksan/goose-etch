@@ -118,6 +118,7 @@ fn ebml_read_vint_id(
     let marker:    u32 = (1 as u32) << ((7 * w) as! u32);
     let data_mask: u32 = marker - 1;
     let data_bits = val & data_mask;
+    // Defense(rfc8794-vint): rejects reserved all-zero and all-one element ID payloads per EBML framing rules. Cost: invalid VINT markers alias real element IDs and desynchronize subsequent offset scans.
     guard data_bits != 0 && data_bits != data_mask else { return 0, pos, Status.InvalidFormat; }
     return val, pos + w, Status.Ok;
 }
@@ -615,6 +616,7 @@ fn ebml_parse_simple_tag_tree(
     meta:  TagMeta&,
     state: EbmlTagState&,
 ) -> Status {
+    // Defense(stack-depth): parses nested SimpleTag elements with a fixed 5-slot stack capped at depth 4. Cost: recursive descent on adversarial Matroska tag trees overflows the call stack.
     var stack: EbmlSimpleFrame[..5] = [];
     stack.push(EbmlSimpleFrame { pos: root.payload_start, end: root.end, .. });
     let max_steps = max(root.end - root.payload_start, 0) * 2 + 2;
@@ -1086,6 +1088,7 @@ fn ebml_void_elem(buf: u8[:], elem: EbmlElem) -> Status {
     }
     var span = buf[elem_off..elem_end];
     let id_len = max(elem.size_vint_off - elem_off, 1);
+    // Invariant(file:ebml/ebml_tags.goose#L1092): picks Void size VINT width 1 when span.len <= 128 so payload stays <= 126 below the 0x7F unknown sentinel. Cost: writing 0x7F as a 1-byte Void size marks the element unknown-size and swallows trailing Segment data.
     let vw = if span.len <= 128 {
         1
     } else {
@@ -1543,6 +1546,7 @@ checkfree fn ebml_patch_vint_be(buf: u8[:], off: i64, vw: i64, val: u64) -> bool
     guard end_off >= off && end_off <= buf.len else { return false; }
     var vint = buf[off..end_off];
     guard vint.len >= 1 else { return false; }
+    // Defense(shift-bounds): guards vw in [1, 8] so (vw - 1 - k) * 8 stays within [0, 56] for every byte. Cost: out-of-range VINT widths trigger invalid shifts and corrupt Segment header length patching.
     for &b, k in vint {
         let shift = ((vw - 1 - k) * 8) as! u32;
         b = ((val >> shift) & 0xFF) as! u8;
@@ -1573,6 +1577,7 @@ fn ebml_update_segment_size<B>(out: B&, base: i64, seg: EbmlElem, seg_end_out: i
         guard ebml_patch_vint_be(out[..], vint_off, vw, new_sz) else { return Status.CorruptedData; }
         return Status.Ok;
     }
+    // Quirk(EBML-unknown-size): expands size VINT width to 4 or 8 bytes when new_sz reaches the unknown-size all-ones sentinel. Cost: overwriting a known-size Segment with all-ones converts the file into an unbounded unknown-size stream.
     let new_vw: i64 = if new_sz < 0x0FFFFFFF { 4 } else { 8 };
     let grow = new_vw - vw;
     guard grow > 0 && grow <= out.cap - out.len else { return Status.BufferTooSmall; }
