@@ -72,6 +72,12 @@ license-fix:
 lint:
     ruff check tools/
 
+logbook:
+    python tools/logbook.py
+
+logbook-check:
+    python tools/logbook.py --check
+
 sloc target=".":
     goose-lit sloc "{{ target }}" --smells --bce
 
@@ -87,6 +93,7 @@ bench *args:
 fuzz mode="debug" max_iters="2048" *args:
     python tools/fuzz_etch.py --mode "{{ mode }}" --max-iters "{{ max_iters }}" {{ args }}
 
+# Requires exiftool on PATH unless --allow-missing-exiftool is passed.
 oracle *args:
     python tools/diff_oracle.py {{ args }}
 

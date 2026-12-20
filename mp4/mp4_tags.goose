@@ -202,6 +202,7 @@ fn mp4_peek_box_header(
             return Mp4Box { .. }, trunc_st;
         }
         let large, _ = read_u64be(buf, pos + MP4_BOX_HDR_SIZE);
+        // Defense(integer-overflow): bounds 64-bit box size to [16, i64::MAX] before casting to i64. Cost: oversized extended-size headers wrap negative and bypass container truncation checks.
         guard large >= (MP4_LARGE_BOX_HDR_SIZE as! u64) && large <= MP4_MAX_I64_U64 else {
             return Mp4Box { .. }, Status.CorruptedData;
         }
@@ -263,6 +264,7 @@ checkfree fn mp4_decode_f64_u32(buf: const u8[:], off: i64) -> u32 {
     let exp_raw: i64 = ((bits >> 52) & 0x7FF) as! i64;
     let exp = exp_raw - 1023;
     guard sign == 0 && exp >= 0 && exp <= 31 else { return 0; }
+    // Defense(shift-bounds): requires 0 <= exp <= 31 so 52 - exp stays in [21, 52] before shifting mantissa. Cost: unbounded IEEE-754 exponents produce undefined shifts or silently truncate large rates.
     let mant:  u64 = (1 << 52) | (bits & 0x000F_FFFF_FFFF_FFFF);
     let shift: u64 = (52 - exp) as! u64;
     return (mant >> shift) as! u32;
@@ -271,6 +273,7 @@ checkfree fn mp4_decode_f64_u32(buf: const u8[:], off: i64) -> u32 {
 checkfree fn mp4_scale_duration_ms(dur: u64, timescale: u32) -> u64 {
     guard timescale > 0 && dur > 0 else { return 0; }
     let ts:      u64 = timescale;
+    // Defense(integer-overflow): splits duration scaling into quotient and remainder when dur > u64::MAX / 1000. Cost: multiplying long timescale durations by 1000 wraps u64 and corrupts reported duration_ms.
     let max_mul: u64 = 0xFFFF_FFFF_FFFF_FFFF / 1000;
     if dur <= max_mul {
         return (dur * 1000) / ts;
@@ -2395,6 +2398,7 @@ fn mp4_patch_tfhd_box(
     let off = tfhd.payload_start + 8;
     let v, _ = read_u64be(buf, off);
     if v <= MP4_MAX_I64_U64 && (v as! i64) >= old_moov_end {
+        // Defense(offset-overflow): verifies delta addition and subtraction stay within u64 bounds before patching base_data_offset. Cost: wrapping 64-bit fragment offsets misaligns every subsequent sample seek.
         if delta >= 0 {
             let add = delta as! u64;
             guard v <= 0xFFFF_FFFF_FFFF_FFFF - add else { return Status.UnsupportedFormat; }
@@ -2656,6 +2660,7 @@ fn mp4_rewrite_tags<B>(
 
     let base = out.len;
     var committed = false;
+    // Invariant(file:mp4/mp4_tags.goose#L2664): failed or overflowing rewrites restore out.len to base before returning. Cost: callers receive truncated moov boxes mixed with prior buffer bytes on error.
     defer if !committed {
         out.resize(base);
     }

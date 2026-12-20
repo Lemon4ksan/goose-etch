@@ -32,3 +32,15 @@
 - `mp4/mp4_tags.goose` -> `std`, `core.types`, `core.encoding`, `core.tag_bag`, `image.exif`
 - `api/etch_api.goose` -> `std`, `core.{types,encoding,tag_bag}`, `id3.*`, `riff.*`, `asf.asf_tags`, `flac.flac`, `ogg.ogg`, `ebml.ebml_tags`, `image.*`, `mp4.mp4_tags`
 - `etch.goose` -> `std`, `core.*`, `id3.*`, `riff.*`, `asf.asf_tags`, `flac.flac`, `ogg.ogg`, `ebml.ebml_tags`, `image.*`, `mp4.mp4_tags`, `api.etch_api`
+
+## Additive `ledger/` slice (`namespace etch_ledger;`)
+
+The standalone `ledger/` package (`ledger/etch_ledger.build`, excluded from `etch.build`) adds a zero-copy span IR, pure `step` contract, and seeded simulator alongside `namespace etch;` without renaming or altering existing `etch::` public APIs. See [docs/architecture.md](docs/architecture.md) for the internal-mechanism glossary and [docs/internals.md](docs/internals.md) for extracted defense and invariant tags.
+
+- Span Ledger (`SpanAtom[]`): offset-indexed view over caller `src: const u8[:]` avoiding `TagBag` payload copies.
+- Edit Plan (`EditOp[]`): sorted, non-overlapping `Keep`/`Drop`/`ZeroInPlace` spans covering `[0..src.len)`.
+- Privacy Class (`PrivacyClass`): `Safe`, `Gps`, `Identifying`, and `Unknown` sensitivity buckets.
+- Bounds Guard (`BoundsBudget`): overflow-safe offset, synchsafe, depth, IFD cycle, `iloc`, and inflate checks.
+- Redaction Sweep (`redaction_sweep`): post-strip scan verifying zero residual identifying byte spans remain.
+
+Standard format names (`EXIF`, `XMP`, `IPTC`, `ID3`, `MP4`, `EBML`, `FLAC`, `Ogg`, `RIFF`, `ASF`) stay standard.

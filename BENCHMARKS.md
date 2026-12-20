@@ -8,7 +8,7 @@ Every benchmark reports `0` heap allocations per operation (`allocs/op = 0`).
 
 | Benchmark | Iters | ns/op | cyc/op | MB/s | net B/op | scr B/op | allocs/op |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `Detect_Formats` (17 formats) | 31608 | 627.4 | 1566.0 | 867.0 | 0 | 0 | 0 |
+| `Detect_Formats` (17 fixtures; `ContainerKind` has 18 formats + `Unknown`) | 31608 | 627.4 | 1566.0 | 867.0 | 0 | 0 | 0 |
 | `Read_ID3v2_Compound` | 4070 | 5007.2 | 12497.5 | 203.3 | 24578 | 49156 | 0 |
 | `Read_FLAC_Metadata` | 12000 | 1197.7 | 2989.2 | 715.6 | 24578 | 0 | 0 |
 | `Read_Ogg_Opus` | 6729 | 2816.6 | 7029.9 | 167.9 | 24578 | 0 | 0 |

@@ -13,6 +13,7 @@ import pathlib
 import shutil
 import struct
 import subprocess
+import sys
 import tempfile
 import zlib
 
@@ -540,9 +541,27 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="Differential metadata oracle for goose-etch vs ffmpeg/ffprobe.")
     ap.add_argument("--filter", default="", help="Substring filter on fixture case name.")
     ap.add_argument("--debug", action="store_true", help="Compile diff_oracle_runner with `goose build --debug`.")
+    ap.add_argument(
+        "--allow-missing-exiftool",
+        action="store_true",
+        help="Opt in to running without exiftool on PATH (prints a warning instead of exiting non-zero).",
+    )
     args = ap.parse_args()
-    exe = build_runner(debug=args.debug)
     exiftool_exe = shutil.which("exiftool")
+    if exiftool_exe is None:
+        print(
+            "[WARN] exiftool not found on PATH; GPS/EXIF cross-check cannot run.",
+            file=sys.stderr,
+            flush=True,
+        )
+        if not args.allow_missing_exiftool:
+            print(
+                "[FAIL] Refusing silent skip without --allow-missing-exiftool.",
+                file=sys.stderr,
+                flush=True,
+            )
+            return 1
+    exe = build_runner(debug=args.debug)
     r_ok = w_ok = s_ok = fails = 0
     with tempfile.TemporaryDirectory() as td_raw:
         td = pathlib.Path(td_raw)
@@ -560,7 +579,7 @@ def main() -> int:
                 fails += 1
                 print(f"[FAIL] {c.name:18s} {type(exc).__name__}: {exc}", flush=True)
     mode = "debug" if args.debug else "release"
-    et_status = "enabled" if exiftool_exe else "skipped(not-on-PATH)"
+    et_status = "enabled" if exiftool_exe else "missing(allowed)"
     print(
         f"[oracle-summary] mode={mode} exiftool={et_status} cases={len(cases)} "
         f"read_pass={r_ok} write_pass={w_ok} strip_pass={s_ok} failures={fails}",
