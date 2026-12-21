@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.2.0](https://github.com/Lemon4ksan/goose-etch/compare/v0.1.0...v0.2.0) (2026-12-21)
+
+
+### Features
+
+* add ledger/ vertical slice, logbook docs, AGENTS.md, and harness fixes ([#2](https://github.com/Lemon4ksan/goose-etch/issues/2)) ([a10a181](https://github.com/Lemon4ksan/goose-etch/commit/a10a181c8f8ff2ba0d4194ac59ffe1ebb4e176ff))
+
 ## 0.1.0 (2026-12-15)
 
 
