@@ -59,4 +59,6 @@ just lint
 
 ## License
 
-Apache License 2.0. See [LICENSE](LICENSE). Copyright (c) 2026 Lemon4ksan (Komolov Arsenii).
+Apache License 2.0. See [LICENSE](LICENSE).
+
+Copyright (c) 2026 Lemon4ksan (Komolov Arsenii).
